@@ -350,6 +350,9 @@ mod fixture_data;
 
 mod vp31_huffman_data;
 
+mod frame_pipeline;
+mod inter_decision;
+
 use oxideav_core::RuntimeContext;
 
 /// Crate-local error type.
@@ -7237,8 +7240,14 @@ pub(crate) fn decode_dct_coefficients_inner(
     // bounds rather than assert! to surface as DctCoefficientHuffman*
     // errors at the call site.
 
-    // Step 2: TIS[bi] = 0 for all bi.
-    let mut tis: Vec<u8> = vec![0u8; nbs_us];
+    // Step 2: TIS[bi] = 0 for all bi. Uncoded blocks start closed
+    // (`TIS = 64`) instead: the main loop never visits them, and
+    // §7.7.1 step 7(b) counts only *coded* blocks whose `TIS` is below
+    // 64 when a zero-length EOB run is expanded.
+    let mut tis: Vec<u8> = bcoded
+        .iter()
+        .map(|&coded| if coded != 0 { 0 } else { 64 })
+        .collect();
     // COEFFS starts all-zero so the implicit "any additional
     // coefficients are still set to zero" clause from the §7.7.3
     // prose (paragraph 2) holds for every block we never visit at
@@ -7970,8 +7979,7 @@ fn encode_dct_coefficients_inner(
 
             // Write the Huffman code, then the extra-bits payload.
             w.write_bits(code, len as u32);
-            for k in 0..pt.n_extra as usize {
-                let (val, nbits) = pt.extra[k];
+            for &(val, nbits) in pt.extra.iter().take(pt.n_extra as usize) {
                 w.write_bits(u32::from(val), u32::from(nbits));
             }
         }
@@ -8863,6 +8871,20 @@ pub fn dequantize_block_from_params(
     Ok(dequantize_block(coeffs_zz, &qmat_dc, &qmat_ac))
 }
 
+/// `⌈2²⁸ / d⌉` for every quantizer value `d` in `1..=4096` (§6.4.3
+/// clamps matrix entries to that range); entry 0 is unused. Lets
+/// [`quantize_block`] divide by multiplying: for a dividend below 2¹⁶
+/// and a divisor of at most 2¹², `⌊a / d⌋ = (a · ⌈2²⁸ / d⌉) >> 28`.
+static QUANT_RECIPROCALS: [u32; 4097] = {
+    let mut out = [0u32; 4097];
+    let mut d = 1usize;
+    while d <= 4096 {
+        out[d] = (1u64 << 28).div_ceil(d as u64) as u32;
+        d += 1;
+    }
+    out
+};
+
 /// Forward (encoder-side) quantization: the inverse of
 /// [`dequantize_block`].
 ///
@@ -8889,6 +8911,9 @@ pub fn dequantize_block_from_params(
 /// magnitudes and the `1..=4096` quantizer range the clamp is never
 /// reached.
 ///
+/// The divisions are carried out as reciprocal multiplications (see
+/// `QUANT_RECIPROCALS`), exact over the whole quantizer range.
+///
 /// Inputs are the same two [`QuantizationMatrix`] arguments
 /// [`dequantize_block`] consumes; callers building a whole frame
 /// pre-compute the at-most-six per-plane matrices once and reuse them
@@ -8904,10 +8929,24 @@ pub fn quantize_block(
     /// Divide `num` by the positive quantizer `den`, rounding to the
     /// nearest integer with ties rounded away from zero, then clamp to
     /// the `i16` range.
+    ///
+    /// For the §6.4.3 quantizer range `1..=4096` the division is a
+    /// multiplication by the tabulated reciprocal `⌈2²⁸ / den⌉`:
+    /// with a dividend below 2¹⁶ (`|num| + den / 2 ≤ 32768 + 2048`) and
+    /// a divisor of at most 2¹², `⌊a / den⌋ = (a · ⌈2²⁸ / den⌉) >> 28`
+    /// exactly.
+    #[inline(always)]
     fn quant_round(num: i32, den: i32) -> i16 {
         debug_assert!(den > 0, "quantizer values are in 1..=4096");
         let half = den / 2;
-        let q = if num >= 0 {
+        let q = if let Some(&recip) = QUANT_RECIPROCALS.get(den as usize)
+            && den > 0
+            && (i32::from(i16::MIN)..=i32::from(i16::MAX)).contains(&num)
+        {
+            let a = u64::from(num.unsigned_abs()) + half as u64;
+            let q = ((a * u64::from(recip)) >> 28) as i32;
+            if num < 0 { -q } else { q }
+        } else if num >= 0 {
             (num + half) / den
         } else {
             (num - half) / den
@@ -9818,45 +9857,84 @@ pub fn forward_dct_2d(input: &[[i16; 8]; 8]) -> [i16; 64] {
 #[derive(Debug)]
 struct BitReader<'a> {
     buf: &'a [u8],
-    /// Byte index of the byte currently being consumed. `bit_pos`
-    /// counts down from 7 to 0 within this byte.
-    byte_pos: usize,
-    /// Bit index within `buf[byte_pos]`. Values 7..=0 correspond to
-    /// the MSb..LSb of the current byte; -1 means "advance to the
-    /// next byte before the next read". Stored as `i8` (signed)
-    /// rather than `u8` so the underflow is cheap to test.
-    bit_pos: i8,
+    /// Number of bits consumed so far: bit `pos` of the stream is bit
+    /// `7 - (pos & 7)` of `buf[pos >> 3]` (§5.2 MSb-first order).
+    pos: usize,
 }
 
 impl<'a> BitReader<'a> {
     /// Create a reader positioned at the MSb of `buf[0]`.
     fn new(buf: &'a [u8]) -> Self {
-        Self {
-            buf,
-            byte_pos: 0,
-            bit_pos: 7,
+        Self { buf, pos: 0 }
+    }
+
+    /// Total number of bits consumed so far.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn bits_consumed(&self) -> usize {
+        self.pos
+    }
+
+    /// Number of unread bits left in the buffer.
+    #[inline]
+    fn bits_left(&self) -> usize {
+        self.buf.len() * 8 - self.pos
+    }
+
+    /// The 64 stream bits starting at the byte holding the cursor,
+    /// MSb-first, zero-padded past the end of the buffer.
+    #[inline]
+    fn window(&self) -> u64 {
+        let byte = self.pos >> 3;
+        if let Some(chunk) = self.buf.get(byte..byte + 8) {
+            u64::from_be_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ])
+        } else {
+            let mut tmp = [0u8; 8];
+            let tail = self.buf.get(byte..).unwrap_or(&[]);
+            tmp[..tail.len()].copy_from_slice(tail);
+            u64::from_be_bytes(tmp)
         }
+    }
+
+    /// The next 32 stream bits without consuming them, zero-padded
+    /// past the end of the buffer (the caller validates what it
+    /// actually uses with [`BitReader::skip`]).
+    #[inline]
+    fn peek32(&self) -> u32 {
+        ((self.window() << (self.pos & 7)) >> 32) as u32
+    }
+
+    /// Consume `n` bits already inspected through
+    /// [`BitReader::peek32`]. Returns [`Error::TruncatedHeader`] (and
+    /// parks the cursor at the end of the buffer) when fewer than `n`
+    /// bits remain.
+    #[inline]
+    fn skip(&mut self, n: u32, field: &'static str) -> Result<(), Error> {
+        if n as usize > self.bits_left() {
+            self.pos = self.buf.len() * 8;
+            return Err(Error::TruncatedHeader { field });
+        }
+        self.pos += n as usize;
+        Ok(())
     }
 
     /// Read `n` bits (0 ≤ n ≤ 32) as an unsigned integer, MSb first.
     /// Returns [`Error::TruncatedHeader`] if the stream is exhausted
     /// before `n` bits have been read.
+    #[inline]
     fn read_bits(&mut self, n: u32, field: &'static str) -> Result<u32, Error> {
         debug_assert!(n <= 32, "read_bits called with n > 32");
-        let mut value: u32 = 0;
-        for _ in 0..n {
-            if self.byte_pos >= self.buf.len() {
-                return Err(Error::TruncatedHeader { field });
-            }
-            let bit = (self.buf[self.byte_pos] >> (self.bit_pos as u8)) & 1;
-            value = (value << 1) | (bit as u32);
-            self.bit_pos -= 1;
-            if self.bit_pos < 0 {
-                self.bit_pos = 7;
-                self.byte_pos += 1;
-            }
+        if n == 0 {
+            return Ok(0);
         }
-        Ok(value)
+        if n as usize > self.bits_left() {
+            self.pos = self.buf.len() * 8;
+            return Err(Error::TruncatedHeader { field });
+        }
+        let value = (self.window() << (self.pos & 7)) >> (64 - n);
+        self.pos += n as usize;
+        Ok(value as u32)
     }
 }
 
@@ -9889,18 +9967,24 @@ impl BitWriter {
 
     /// Write the low `n` bits of `value` (0 ≤ n ≤ 32), MSb first. Bits
     /// above bit `n - 1` are ignored.
+    #[inline]
     fn write_bits(&mut self, value: u32, n: u32) {
         debug_assert!(n <= 32, "write_bits called with n > 32");
-        for i in (0..n).rev() {
-            let bit = ((value >> i) & 1) as u8;
-            self.cur = (self.cur << 1) | bit;
-            self.nbits += 1;
-            if self.nbits == 8 {
-                self.bytes.push(self.cur);
-                self.cur = 0;
-                self.nbits = 0;
-            }
+        if n == 0 {
+            return;
         }
+        // Accumulate MSb-first in a 64-bit register: at most 7 pending
+        // bits plus 32 new ones, then flush every whole byte.
+        let masked = u64::from(value) & ((1u64 << n) - 1);
+        let mut acc = (u64::from(self.cur) << n) | masked;
+        let mut have = u32::from(self.nbits) + n;
+        while have >= 8 {
+            have -= 8;
+            self.bytes.push((acc >> have) as u8);
+        }
+        acc &= (1u64 << have) - 1;
+        self.cur = acc as u8;
+        self.nbits = have as u8;
     }
 
     /// Finish writing and return the packed bytes. Any partially-filled
@@ -10685,12 +10769,9 @@ pub fn reconstruct_frame(
         // values are already clamped to 0..=255 by step 2(f)ii /
         // 2(f)iii inside reconstruct_block.
         let stride = plane_w as usize;
-        for by_off in 0..8usize {
-            for bx_off in 0..8usize {
-                let row = by as usize + by_off;
-                let col = bx as usize + bx_off;
-                samples[row * stride + col] = block.samples[by_off][bx_off];
-            }
+        for (by_off, src_row) in block.samples.iter().enumerate() {
+            let at = (by as usize + by_off) * stride + bx as usize;
+            samples[at..at + 8].copy_from_slice(src_row);
         }
     }
 
@@ -13205,6 +13286,10 @@ pub struct FrameDecoder {
     /// Number of frames decoded so far; the first must be intra per
     /// §7.1 step 2.
     frames_decoded: u64,
+    /// Cross-frame state of the throughput-oriented pipeline (token
+    /// lookup tables, coefficient scratch, spare plane set, worker
+    /// budget).
+    pipeline: frame_pipeline::PipelineState,
 }
 
 impl FrameDecoder {
@@ -13217,13 +13302,28 @@ impl FrameDecoder {
     pub fn new(ident: TheoraIdentHeader, setup: SetupHeaderTables) -> Result<Self, Error> {
         let geometry = build_frame_geometry(&ident)?;
         let refs = ReferenceFrameStore::zeroed(geometry.dims_y, geometry.dims_c)?;
+        let pipeline = frame_pipeline::PipelineState::new(&geometry, &setup.huffman_tables[..]);
         Ok(Self {
             ident,
             setup,
             geometry,
             refs,
             frames_decoded: 0,
+            pipeline,
         })
+    }
+
+    /// Grant the decoder a worker budget: up to `threads` threads
+    /// reconstruct and loop-filter bands of super-block rows
+    /// concurrently. The default is `1` (serial); values below 1 are
+    /// treated as 1. The decoded output is identical at every budget.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.pipeline.threads = threads.max(1);
+    }
+
+    /// The worker budget set by [`FrameDecoder::set_threads`].
+    pub fn threads(&self) -> usize {
+        self.pipeline.threads
     }
 
     /// The identification header this decoder was built from.
@@ -13289,6 +13389,117 @@ impl FrameDecoder {
     /// zero-byte duplicate-frame marker (there is no reference frame to
     /// duplicate at stream start).
     pub fn decode_frame(&mut self, packet: &[u8]) -> Result<DecodedFrame, Error> {
+        let (ftype, qis) = self.decode_frame_in_place(packet)?;
+        Ok(DecodedFrame {
+            ftype,
+            qis,
+            frame: ReconstructedFrame {
+                samples_y: self.refs.previous_y.clone(),
+                samples_cb: self.refs.previous_cb.clone(),
+                samples_cr: self.refs.previous_cr.clone(),
+                dims_y: self.geometry.dims_y,
+                dims_cb: self.geometry.dims_c,
+                dims_cr: self.geometry.dims_c,
+            },
+        })
+    }
+
+    /// Decode one video-data packet per §7.11, leaving the
+    /// reconstructed frame in the previous-frame slot of
+    /// [`FrameDecoder::reference_store`] instead of returning a copy.
+    /// Returns the frame type and the frame's `qi` list.
+    ///
+    /// This is the allocation-free form of
+    /// [`FrameDecoder::decode_frame`] (same procedure, same errors,
+    /// same reference-frame state afterwards): the frame is
+    /// reconstructed into a spare plane set which is then swapped with
+    /// the previous-frame reference.
+    pub fn decode_frame_in_place(&mut self, packet: &[u8]) -> Result<(FrameType, Vec<u8>), Error> {
+        let g = &self.geometry;
+        let data = match classify_frame_decode_packet(packet) {
+            FrameDecodePacket::Empty => {
+                // §7.11 step 2: an inter frame with no coded blocks.
+                // Every block is copied from the previous frame and
+                // the loop filter has no coded block to visit, so the
+                // previous-frame reference already *is* the result.
+                if self.frames_decoded == 0 {
+                    return Err(Error::FirstFrameEmptyPacket);
+                }
+                if g.nbs == 0 {
+                    return Err(Error::EmptyPacketFrameStateZeroNbs);
+                }
+                self.frames_decoded += 1;
+                return Ok((FrameType::Inter, vec![63u8]));
+            }
+            FrameDecodePacket::Data(data) => data,
+        };
+        let cb_slices: Vec<&[u32]> = g.chroma_cb.iter().map(|v| v.as_slice()).collect();
+        let cr_slices: Vec<&[u32]> = g.chroma_cr.iter().map(|v| v.as_slice()).collect();
+        let mut r = BitReader::new(data);
+        // §7.11 steps 1(a)–1(e) on the shared reader.
+        let header = decode_frame_header_inner(&mut r, self.frames_decoded == 0)?;
+        let bcoded = decode_coded_block_flags_inner(
+            &mut r,
+            header.ftype,
+            g.nsbs,
+            g.nbs,
+            &g.block_to_super_block,
+        )?;
+        let mbmodes = decode_macroblock_modes_inner(
+            &mut r,
+            header.ftype,
+            g.nmbs,
+            g.nbs,
+            &bcoded,
+            &g.macro_block_to_luma_blocks,
+        )?;
+        let mvects = decode_macroblock_motion_vectors_inner(
+            &mut r,
+            header.ftype,
+            g.pf,
+            g.nbs,
+            g.nmbs,
+            &bcoded,
+            &mbmodes,
+            &g.macro_block_to_luma_blocks,
+            ChromaBlockLayout {
+                cb: &cb_slices,
+                cr: &cr_slices,
+            },
+        )?;
+        let qiis = decode_block_level_qi_inner(&mut r, g.nbs, &bcoded, header.nqis())?;
+        // Steps 1(f)–8.
+        frame_pipeline::finish_frame(
+            &mut r,
+            &frame_pipeline::FrontEnd {
+                ftype: header.ftype,
+                qis: &header.qis,
+                bcoded: &bcoded,
+                mbmodes: &mbmodes,
+                mvects: &mvects,
+                qiis: &qiis,
+            },
+            g,
+            &self.setup.huffman_tables[..],
+            &self.setup.quantization_parameters,
+            &self.setup.loop_filter_limits,
+            &mut self.pipeline,
+            &mut self.refs,
+        )?;
+        self.frames_decoded += 1;
+        Ok((header.ftype, header.qis))
+    }
+
+    /// [`FrameDecoder::decode_frame`] computed by chaining the
+    /// step-by-step §7 procedures ([`decode_data_packet_header_and_blocks`]
+    /// → [`reconstruct_frame`] → [`loop_filter_frame`] →
+    /// [`ReferenceFrameStore::promote_from_reconstructed`]) with every
+    /// intermediate array materialised. Slow; kept as the
+    /// specification-literal oracle the throughput-oriented pipeline is
+    /// tested against.
+    // internal — exposed for tests/fuzz; not part of the stable API
+    #[doc(hidden)]
+    pub fn decode_frame_stepwise(&mut self, packet: &[u8]) -> Result<DecodedFrame, Error> {
         let g = &self.geometry;
         let nbs = g.nbs as usize;
         let nmbs = g.nmbs as usize;
@@ -13590,6 +13801,20 @@ pub struct FrameEncoder {
     /// masks error — take the coarser candidate and flat blocks the
     /// finer one. Only the multi-`qi` paths read it.
     activity_masking: u8,
+    /// Worker budget for the per-macro-block and per-block stages
+    /// (1 = serial). The emitted packets do not depend on it.
+    threads: usize,
+    /// The previous-reference vector the motion search settled on for
+    /// each macro block of the last committed inter frame — seeds for
+    /// the next frame's searches (fixed before a frame starts, so the
+    /// per-macro-block analysis stays order independent).
+    motion_hint: Option<Vec<MotionVector>>,
+    /// The searched vector field of the most recently *planned* inter
+    /// frame, promoted to `motion_hint` once that frame is committed.
+    planned_motion: std::sync::Mutex<Option<Vec<MotionVector>>>,
+    /// The left / right / lower / upper neighbour of every macro block
+    /// (coded-order indices; `u32::MAX` at a frame edge).
+    mb_neighbors: Vec<[u32; 4]>,
 }
 
 /// Per-macro-block motion strategy the shared inter-frame encode body
@@ -13788,6 +14013,10 @@ fn rd_lambda_for_qis(
     Ok(inter_rd_lambda_from_step(gm as u16))
 }
 
+/// A coded block's quantised coefficients (zig-zag order) and its
+/// §7.6 `qi` index.
+type CodedBlock = ([i16; 64], u8);
+
 struct InterFramePlan {
     /// Per-macro-block §7.5.2 coding mode, post LAST1/LAST2 recode.
     mbmodes: Vec<MacroBlockMode>,
@@ -13818,12 +14047,48 @@ impl FrameEncoder {
             return Err(Error::QuantIndexOutOfRange { qi: qi as usize });
         }
         let geometry = build_frame_geometry(&ident)?;
+        // Macro-block adjacency in the frame, from the position of
+        // each macro block's first luma block.
+        let (mbw, mbh) = (ident.fmbw as usize, ident.fmbh as usize);
+        let mut mb_at = vec![u32::MAX; mbw * mbh];
+        let mb_pos: Vec<(usize, usize)> = geometry
+            .macro_block_to_luma_blocks
+            .iter()
+            .map(|abcd| {
+                let bi = abcd[0] as usize;
+                (
+                    geometry.bx_of_block[bi] as usize / 16,
+                    geometry.by_of_block[bi] as usize / 16,
+                )
+            })
+            .collect();
+        for (mbi, &(x, y)) in mb_pos.iter().enumerate() {
+            if let Some(slot) = mb_at.get_mut(y * mbw + x) {
+                *slot = mbi as u32;
+            }
+        }
+        let mb_neighbors: Vec<[u32; 4]> = mb_pos
+            .iter()
+            .map(|&(x, y)| {
+                let at = |x: usize, y: usize| mb_at[y * mbw + x];
+                [
+                    if x > 0 { at(x - 1, y) } else { u32::MAX },
+                    if x + 1 < mbw { at(x + 1, y) } else { u32::MAX },
+                    if y > 0 { at(x, y - 1) } else { u32::MAX },
+                    if y + 1 < mbh { at(x, y + 1) } else { u32::MAX },
+                ]
+            })
+            .collect();
         Ok(Self {
             ident,
             setup,
             geometry,
             qi,
             activity_masking: 0,
+            threads: 1,
+            mb_neighbors,
+            motion_hint: None,
+            planned_motion: std::sync::Mutex::new(None),
         })
     }
 
@@ -13832,6 +14097,42 @@ impl FrameEncoder {
     /// values clamp to `2`). See [`TheoraEncoder::with_activity_masking`].
     pub fn set_activity_masking(&mut self, level: u8) {
         self.activity_masking = level.min(2);
+    }
+
+    /// Grant the encoder a worker budget for its per-macro-block
+    /// analysis and per-block coding stages. The default is `1`
+    /// (serial); values below 1 are treated as 1. Every packet is
+    /// byte-identical at every budget.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.max(1);
+    }
+
+    /// The worker budget set by [`FrameEncoder::set_threads`].
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Adopt the motion field of the inter frame planned last as the
+    /// search seeds of the next one. Call when that frame's packet is
+    /// the one actually emitted.
+    pub(crate) fn promote_planned_motion(&mut self) {
+        let planned = self
+            .planned_motion
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if planned.is_some() {
+            self.motion_hint = planned;
+        }
+    }
+
+    /// Forget a planned motion field whose frame was not emitted as
+    /// planned (replaced by a keyframe).
+    pub(crate) fn discard_planned_motion(&mut self) {
+        *self
+            .planned_motion
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Mean absolute deviation of an 8×8 block from its own mean, in
@@ -14041,35 +14342,39 @@ impl FrameEncoder {
         // the intra side — the keyframe selector election is already
         // dominated by the DC group — so the intra RDOQ keeps the
         // group-minimum costs.)
-        let mut coeffs = vec![[0i16; 64]; nbs];
-        for (bi, out) in coeffs.iter_mut().enumerate() {
-            let pli = g.pli_of_block[bi] as usize;
-            let (plane, pw, ph) = match pli {
-                0 => (&frame.samples_y, g.dims_y.width, g.dims_y.height),
-                1 => (&frame.samples_cb, g.dims_c.width, g.dims_c.height),
-                _ => (&frame.samples_cr, g.dims_c.width, g.dims_c.height),
-            };
-            let block = Self::extract_block(plane, pw, ph, g.bx_of_block[bi], g.by_of_block[bi])?;
-            // Subtract the §7.9.1.1 intra predictor (constant 128).
-            let mut residual = [[0i16; 8]; 8];
-            for (r, row) in residual.iter_mut().enumerate() {
-                for (c, slot) in row.iter_mut().enumerate() {
-                    *slot = block[r][c] - 128;
+        // Blocks are transformed and quantised independently of one
+        // another, so they are spread over the worker budget.
+        let blocks: Vec<Result<[i16; 64], Error>> =
+            inter_decision::par_map(self.threads, nbs, |bi| {
+                let pli = g.pli_of_block[bi] as usize;
+                let (plane, pw, ph) = match pli {
+                    0 => (&frame.samples_y, g.dims_y.width, g.dims_y.height),
+                    1 => (&frame.samples_cb, g.dims_c.width, g.dims_c.height),
+                    _ => (&frame.samples_cr, g.dims_c.width, g.dims_c.height),
+                };
+                let block =
+                    Self::extract_block(plane, pw, ph, g.bx_of_block[bi], g.by_of_block[bi])?;
+                // Subtract the §7.9.1.1 intra predictor (constant 128).
+                let mut residual = [[0i16; 8]; 8];
+                for (r, row) in residual.iter_mut().enumerate() {
+                    for (c, slot) in row.iter_mut().enumerate() {
+                        *slot = block[r][c] - 128;
+                    }
                 }
-            }
-            let dqc = forward_dct_2d(&residual);
-            let mut q = quantize_block(&dqc, &qmats_dc[pli], &qmats_ac[qiis[bi] as usize][pli]);
-            // Rate-distortion-optimized quantization on the AC levels
-            // (DC untouched — §7.8 prediction chain).
-            rdoq_refine(
-                &mut q,
-                &dqc,
-                &qmats_ac[qiis[bi] as usize][pli],
-                &token_costs,
-                lambda,
-            );
-            *out = q;
-        }
+                let dqc = frame_pipeline::forward_dct_block(&residual);
+                let mut q = quantize_block(&dqc, &qmats_dc[pli], &qmats_ac[qiis[bi] as usize][pli]);
+                // Rate-distortion-optimized quantization on the AC levels
+                // (DC untouched — §7.8 prediction chain).
+                rdoq_refine(
+                    &mut q,
+                    &dqc,
+                    &qmats_ac[qiis[bi] as usize][pli],
+                    &token_costs,
+                    lambda,
+                );
+                Ok(q)
+            });
+        let mut coeffs = blocks.into_iter().collect::<Result<Vec<_>, Error>>()?;
 
         // Step 2: forward DC prediction. Every block is INTRA so
         // mbmodes is uniform; bcoded is all-coded.
@@ -14372,7 +14677,7 @@ impl FrameEncoder {
                     *slot = src[r][c] - 128;
                 }
             }
-            let dqc = forward_dct_2d(&residual);
+            let dqc = frame_pipeline::forward_dct_block(&residual);
 
             let mut best: Option<(u64, u8)> = None;
             for (cand, ac) in qmats_ac.iter().enumerate() {
@@ -14381,7 +14686,7 @@ impl FrameEncoder {
                 // will (128 predictor + dequantized inverse DCT,
                 // clamped) and take the SSD against the source.
                 let dqc_rec = dequantize_block(&q, &qmats_dc[pli], &ac[pli]);
-                let rec = inverse_dct_2d(&dqc_rec);
+                let rec = frame_pipeline::inverse_dct_block(&dqc_rec);
                 let mut ssd = 0u64;
                 for r in 0..8 {
                     for c in 0..8 {
@@ -14839,222 +15144,19 @@ impl FrameEncoder {
                 }
             }
             MotionPlan::RateDistortion => {
-                // Running §7.5.2 LAST1 / LAST2 motion-vector predictor
-                // state, advanced exactly as the post-decision recode pass
-                // (and the decoder) advance it. An `INTER_MV` candidate
-                // whose vector already equals `last1` or `last2` will be
-                // recoded as `INTER_MV_LAST` / `INTER_MV_LAST2` (no
-                // explicit MV bits), so the RD rate term must charge it
-                // zero MV bits here too — otherwise the decision would
-                // over-penalise a vector the predictor already supplies for
-                // free. Predicting the discount inside the loop lets a
-                // predictor-matching `INTER_MV` win where a flat 12-bit MV
-                // charge would have lost to `INTER_NOMV`.
-                let mut last1 = MotionVector::ZERO;
-                let mut last2 = MotionVector::ZERO;
-                // The previous macro block's searched winners, seeding
-                // the next search (coded-order spatial coherence).
-                let mut neighbor_prev = MotionVector::ZERO;
-                let mut neighbor_gold = MotionVector::ZERO;
-                for mbi in 0..nmbs {
-                    // SAD-domain λ for the in-search MV rate penalty:
-                    // λ prices SSD per bit; per-sample absolute error
-                    // scales as its square root over the 256-sample
-                    // macro block, so √λ is the right order. Measured
-                    // near-neutral to slightly positive on the ladder
-                    // battery (the RD mode decision already reprices
-                    // the winner); kept because it bounds how far the
-                    // descent wanders for noise-level SAD gains.
-                    let lambda_sad = isqrt_u64(lambda) as u32;
-                    let (prev_mv, _) = self.search_macro_block_mv_seeded_priced(
-                        frame,
-                        refs,
-                        mbi,
-                        ReferenceFrame::Previous,
-                        &[last1, last2, neighbor_prev],
-                        lambda_sad,
-                    );
-                    // (Seeding the golden search with the previous-
-                    // reference winners as well was measured at
-                    // +0.2 % mean BD-rate — the two references rarely
-                    // share a displacement — so it keeps its own
-                    // spatial seed only.)
-                    let (gold_mv, _) = self.search_macro_block_mv_seeded_priced(
-                        frame,
-                        refs,
-                        mbi,
-                        ReferenceFrame::Golden,
-                        &[neighbor_gold],
-                        lambda_sad,
-                    );
-                    neighbor_prev = prev_mv;
-                    neighbor_gold = gold_mv;
-
-                    // Candidate uniform modes, each scored by its true
-                    // rate-distortion cost. INTER_NOMV is always a
-                    // candidate (zero MV, previous reference, no MV bits);
-                    // the searched previous / golden vectors add their
-                    // explicit-MV and zero-MV golden variants.
-                    let mut candidates: Vec<(MacroBlockMode, MotionVector)> = vec![
-                        (MacroBlockMode::InterNoMv, MotionVector::ZERO),
-                        (MacroBlockMode::InterMv, prev_mv),
-                        (MacroBlockMode::InterGoldenNoMv, MotionVector::ZERO),
-                        (MacroBlockMode::InterGoldenMv, gold_mv),
-                    ];
-                    // The running LAST1 / LAST2 predictors as explicit
-                    // candidates of their own: the SAD descent only
-                    // takes them as seeds, so a predictor that loses
-                    // the SAD race by a few units to a searched vector
-                    // still wins the *rate-distortion* race when the
-                    // searched vector has to pay its Table 7.23 bits
-                    // and the predictor pays none (it recodes as
-                    // INTER_MV_LAST / INTER_MV_LAST2).
-                    for seed in [last1, last2] {
-                        if seed != MotionVector::ZERO
-                            && !candidates
-                                .iter()
-                                .any(|&(m, v)| m == MacroBlockMode::InterMv && v == seed)
-                        {
-                            candidates.push((MacroBlockMode::InterMv, seed));
-                        }
-                    }
-
-                    let mut best_mode = MacroBlockMode::InterNoMv;
-                    let mut best_mv = MotionVector::ZERO;
-                    let mut best_cost = u64::MAX;
-                    for &(mode, mv) in candidates.iter() {
-                        // An explicit-MV candidate whose vector is zero is
-                        // redundant with its NOMV sibling (same predictor,
-                        // but it would spend MV bits) — skip it.
-                        if matches!(
-                            mode,
-                            MacroBlockMode::InterMv | MacroBlockMode::InterGoldenMv
-                        ) && mv == MotionVector::ZERO
-                        {
-                            continue;
-                        }
-                        // MV-bit charge: an `INTER_MV` whose vector matches
-                        // the running predictor recodes to a LAST mode and
-                        // spends no MV bits; the GOLDEN explicit mode is
-                        // never in the LAST history so always pays full
-                        // bits; zero-MV / NOMV modes pay nothing.
-                        let mv_bits = match mode {
-                            MacroBlockMode::InterMv if mv == last1 || mv == last2 => 0,
-                            MacroBlockMode::InterMv | MacroBlockMode::InterGoldenMv => {
-                                mv_huffman_bits(mv)
-                            }
-                            _ => 0,
-                        };
-                        let cost = self.mb_uniform_mode_cost(
-                            frame,
-                            refs,
-                            &qmats,
-                            &token_costs,
-                            mbi,
-                            mode,
-                            mv,
-                            lambda,
-                            mv_bits,
-                        )?;
-                        // Strict improvement keeps the earlier (cheaper-
-                        // header) candidate on ties, biasing toward
-                        // INTER_NOMV / previous-reference modes.
-                        if cost < best_cost {
-                            best_cost = cost;
-                            best_mode = mode;
-                            best_mv = mv;
-                        }
-                    }
-
-                    // INTRA candidate: the eighth §7.5.2 coding mode.
-                    // New or occluded content can be cheaper to code
-                    // from scratch (the §7.9.1.1 flat-128 predictor and
-                    // the qti = 0 intra matrices) than as a residual
-                    // against either reference. Its blocks are always
-                    // coded (an uncoded block would copy the zero-MV
-                    // previous reference — the wrong predictor), it
-                    // transmits no MV bits, and per §7.5.2 it neither
-                    // recodes to a LAST mode nor perturbs the running
-                    // LAST1 / LAST2 history.
-                    let intra_cost =
-                        self.mb_intra_mode_cost(frame, &qmats_intra, &token_costs, mbi, lambda)?;
-                    if intra_cost < best_cost {
-                        best_cost = intra_cost;
-                        best_mode = MacroBlockMode::Intra;
-                        best_mv = MotionVector::ZERO;
-                    }
-
-                    // Four-MV candidate: an independent vector per luma
-                    // block. Only worth coding when its delivered
-                    // distortion beats every uniform mode by enough to
-                    // pay for the four explicit vectors; the §7.4 mode
-                    // code + 4×12 MV bits are already folded into its
-                    // cost. A four-MV whose searched vectors are all
-                    // identical is strictly dominated by the uniform
-                    // INTER_MV (same predictor, fewer MV bits), so it can
-                    // never win the strict comparison and falls back to
-                    // the uniform winner.
-                    // The per-block searches are priced for their
-                    // explicit vector bits but deliberately *not*
-                    // seeded with the macro block's uniform winner:
-                    // seeding was measured at +0.9 % mean BD-rate
-                    // (the descent then settles next to the uniform
-                    // vector and four-MV loses the per-block
-                    // diversity that is its whole point), pricing at
-                    // −0.4 %.
-                    let (four_cost, four_luma) = self.mb_four_mv_cost(
-                        frame,
-                        refs,
-                        &qmats,
-                        &token_costs,
-                        mbi,
-                        lambda,
-                        &[],
-                        lambda_sad,
-                    )?;
-                    let chosen_mode;
-                    if four_cost < best_cost {
-                        chosen_mode = MacroBlockMode::InterMvFour;
-                        mbmodes[mbi] = MacroBlockMode::InterMvFour;
-                        four_mv_luma[mbi] = Some(four_luma);
-                        // `mb_mv` is unused for four-MV blocks; leave it
-                        // at the zero default.
-                    } else {
-                        chosen_mode = best_mode;
-                        mbmodes[mbi] = best_mode;
-                        mb_mv[mbi] = best_mv;
-                    }
-
-                    // Advance the LAST1 / LAST2 predictor mirroring the
-                    // recode pass. Only previous-reference explicit-MV
-                    // modes update it: an `INTER_MV` that matches the
-                    // predictor recodes to a LAST mode (LAST1 unchanged for
-                    // LAST1, LAST1/LAST2 swap for LAST2), a non-matching
-                    // `INTER_MV` shifts (LAST2 = LAST1, LAST1 = mv), and
-                    // `INTER_MV_FOUR` shifts in its last coded luma vector
-                    // (here approximated by the macro block's searched
-                    // previous vector — the four searched vectors only
-                    // differ when four-MV wins, and the recode pass applies
-                    // the exact rule against the real coded table). NOMV /
-                    // GOLDEN modes leave the predictor untouched.
-                    match chosen_mode {
-                        MacroBlockMode::InterMv => {
-                            if best_mv == last1 {
-                                // INTER_MV_LAST: no update.
-                            } else if best_mv == last2 {
-                                std::mem::swap(&mut last1, &mut last2);
-                            } else {
-                                last2 = last1;
-                                last1 = best_mv;
-                            }
-                        }
-                        MacroBlockMode::InterMvFour => {
-                            last2 = last1;
-                            last1 = prev_mv;
-                        }
-                        _ => {}
-                    }
-                }
+                // The joint decision over every §7.5.2 mode: a
+                // per-macro-block analysis (motion search plus the
+                // priced candidates) and a serial sweep that resolves
+                // the LAST1 / LAST2 bit charges — see `inter_decision`.
+                let decision =
+                    self.decide_modes_rd(frame, refs, &qmats, &qmats_intra, &token_costs, lambda)?;
+                mb_mv = decision.mb_mv;
+                mbmodes = decision.mbmodes;
+                four_mv_luma = decision.four_mv_luma;
+                *self
+                    .planned_motion
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(decision.searched_prev);
             }
         }
 
@@ -15108,6 +15210,17 @@ impl FrameEncoder {
         // *selected* tables — the codes the stream actually spends.
         // The mode decision and motion vectors are fixed before this
         // loop and are unaffected.
+        // Every block's motion vector, resolved once: INTER_MV_FOUR
+        // macro blocks already populated `block_mv` per block (luma
+        // per-block, chroma averaged) above; every other mode shares
+        // the macro block's uniform vector, which the §7.5.2 INTER_MV /
+        // INTER_GOLDEN_MV decode assigns to every coded block.
+        for (bi, mv) in block_mv.iter_mut().enumerate() {
+            let mbi = g.mbi_of_block[bi] as usize;
+            if mbmodes[mbi] != MacroBlockMode::InterMvFour {
+                *mv = mb_mv[mbi];
+            }
+        }
         let mut plane_costs: Option<[TokenBitCosts; 2]> = None;
         for phase in 0..2 {
             if phase == 1 {
@@ -15130,184 +15243,183 @@ impl FrameEncoder {
                 coeffs.iter_mut().for_each(|c| *c = [0i16; 64]);
                 qiis.iter_mut().for_each(|q| *q = 0);
             }
-            for bi in 0..nbs {
-                let pli = g.pli_of_block[bi] as usize;
-                let costs_in_use: &TokenBitCosts = match &plane_costs {
-                    Some(pc) => &pc[usize::from(pli != 0)],
-                    None => &token_costs,
-                };
-                let (plane, pw, ph) = match pli {
-                    0 => (&frame.samples_y, g.dims_y.width, g.dims_y.height),
-                    1 => (&frame.samples_cb, g.dims_c.width, g.dims_c.height),
-                    _ => (&frame.samples_cr, g.dims_c.width, g.dims_c.height),
-                };
-                let bx = g.bx_of_block[bi];
-                let by = g.by_of_block[bi];
-                let mbi = g.mbi_of_block[bi] as usize;
-                let mode = mbmodes[mbi];
-                let force_coded = force_coded_for(mode);
-                // The block's motion vector. INTER_MV_FOUR macro blocks
-                // already populated `block_mv` per block (luma per-block,
-                // chroma averaged) above; every other mode shares the macro
-                // block's uniform vector, which the §7.5.2 INTER_MV /
-                // INTER_GOLDEN_MV decode assigns to every coded block.
-                if mode != MacroBlockMode::InterMvFour {
-                    block_mv[bi] = mb_mv[mbi];
-                }
-                let mv = block_mv[bi];
+            // Each block is coded independently of the others (modes,
+            // vectors and token prices are fixed), so the blocks are
+            // spread over the worker budget.
+            let coded_blocks: Vec<Result<Option<CodedBlock>, Error>> =
+                inter_decision::par_map(self.threads, nbs, |bi| {
+                    let pli = g.pli_of_block[bi] as usize;
+                    let costs_in_use: &TokenBitCosts = match &plane_costs {
+                        Some(pc) => &pc[usize::from(pli != 0)],
+                        None => &token_costs,
+                    };
+                    let (plane, pw, ph) = match pli {
+                        0 => (&frame.samples_y, g.dims_y.width, g.dims_y.height),
+                        1 => (&frame.samples_cb, g.dims_c.width, g.dims_c.height),
+                        _ => (&frame.samples_cr, g.dims_c.width, g.dims_c.height),
+                    };
+                    let bx = g.bx_of_block[bi];
+                    let by = g.by_of_block[bi];
+                    let mbi = g.mbi_of_block[bi] as usize;
+                    let mode = mbmodes[mbi];
+                    let force_coded = force_coded_for(mode);
+                    let mv = block_mv[bi];
 
-                let src = Self::extract_block(plane, pw, ph, bx, by)?;
-                // Predictor tile + forward-DCT residual + quantization
-                // matrices, per the macro block's mode. INTRA blocks use
-                // the §7.9.1.1 flat-128 predictor and the qti = 0 intra
-                // matrices (§7.9.4 step 2(d)ii resolves qti from the
-                // block's coding mode, not the frame type — no reference
-                // frame is read); every other mode reads its
-                // motion-compensated reference (§7.9.4 Table 7.75: Golden
-                // for the GOLDEN modes, Previous otherwise) and the
-                // qti = 1 inter matrices.
-                let (pred, dqc, dc_mat, ac_mats) = if mode == MacroBlockMode::Intra {
-                    let pred = [[128u8; 8]; 8];
-                    let mut residual = [[0i16; 8]; 8];
-                    for r in 0..8 {
-                        for c in 0..8 {
-                            residual[r][c] = src[r][c] - 128;
-                        }
-                    }
-                    (
-                        pred,
-                        forward_dct_2d(&residual),
-                        &qmats_intra[pli],
-                        &qmats_ac_intra[..],
-                    )
-                } else {
-                    let refframe = reference_frame_for_mb_mode(mode);
-                    let refp = refs.pick(refframe, pli)?;
-                    let (hsub, vsub) = plane_subsampling(g.pf, pli);
-                    let pred = inter_block_predictor_plane(&refp, bx, by, mv, hsub, vsub)?;
-
-                    // Residual = source - predictor.
-                    let mut residual = [[0i16; 8]; 8];
-                    for r in 0..8 {
-                        for c in 0..8 {
-                            residual[r][c] = src[r][c] - pred[r][c] as i16;
-                        }
-                    }
-                    (
-                        pred,
-                        forward_dct_2d(&residual),
-                        &qmats[pli],
-                        &qmats_ac_inter[..],
-                    )
-                };
-
-                // Quantize. A single-qi frame takes one pass at qis[0]; a
-                // multi-qi frame scores every candidate AC quantizer by
-                // delivered distortion + λ × measured token rate and
-                // records the winner's §7.6 selector. The DC quantizer is
-                // always qis[0] (the §7.6 preamble's rule, so §7.8 DC
-                // prediction is untouched by the per-block choice).
-                let block_lambda = Self::masked_lambda(
-                    lambda,
-                    self.activity_masking,
-                    Self::block_activity(&src),
-                    mean_activity,
-                );
-                let (mut q, qii) = if nqis == 1 {
-                    (quantize_block(&dqc, dc_mat, &ac_mats[0][pli]), 0u8)
-                } else {
-                    let mut best_q = [0i16; 64];
-                    let mut best_qii = 0u8;
-                    let mut best_cost = u64::MAX;
-                    for (cand, ac) in ac_mats.iter().enumerate() {
-                        let qc = quantize_block(&dqc, dc_mat, &ac[pli]);
-                        // Reconstruct exactly as the decoder will and take
-                        // the delivered SSD against the source block.
-                        let dqc_rec = dequantize_block(&qc, dc_mat, &ac[pli]);
-                        let rec = inverse_dct_2d(&dqc_rec);
-                        let mut ssd = 0u64;
+                    let src = Self::extract_block(plane, pw, ph, bx, by)?;
+                    // Predictor tile + forward-DCT residual + quantization
+                    // matrices, per the macro block's mode. INTRA blocks use
+                    // the §7.9.1.1 flat-128 predictor and the qti = 0 intra
+                    // matrices (§7.9.4 step 2(d)ii resolves qti from the
+                    // block's coding mode, not the frame type — no reference
+                    // frame is read); every other mode reads its
+                    // motion-compensated reference (§7.9.4 Table 7.75: Golden
+                    // for the GOLDEN modes, Previous otherwise) and the
+                    // qti = 1 inter matrices.
+                    let (pred, dqc, dc_mat, ac_mats) = if mode == MacroBlockMode::Intra {
+                        let pred = [[128u8; 8]; 8];
+                        let mut residual = [[0i16; 8]; 8];
                         for r in 0..8 {
                             for c in 0..8 {
+                                residual[r][c] = src[r][c] - 128;
+                            }
+                        }
+                        (
+                            pred,
+                            frame_pipeline::forward_dct_block(&residual),
+                            &qmats_intra[pli],
+                            &qmats_ac_intra[..],
+                        )
+                    } else {
+                        let refframe = reference_frame_for_mb_mode(mode);
+                        let refp = refs.pick(refframe, pli)?;
+                        let (hsub, vsub) = plane_subsampling(g.pf, pli);
+                        let pred = inter_block_predictor_plane(&refp, bx, by, mv, hsub, vsub)?;
+
+                        // Residual = source - predictor.
+                        let mut residual = [[0i16; 8]; 8];
+                        for r in 0..8 {
+                            for c in 0..8 {
+                                residual[r][c] = src[r][c] - pred[r][c] as i16;
+                            }
+                        }
+                        (
+                            pred,
+                            frame_pipeline::forward_dct_block(&residual),
+                            &qmats[pli],
+                            &qmats_ac_inter[..],
+                        )
+                    };
+
+                    // Quantize. A single-qi frame takes one pass at qis[0]; a
+                    // multi-qi frame scores every candidate AC quantizer by
+                    // delivered distortion + λ × measured token rate and
+                    // records the winner's §7.6 selector. The DC quantizer is
+                    // always qis[0] (the §7.6 preamble's rule, so §7.8 DC
+                    // prediction is untouched by the per-block choice).
+                    let block_lambda = Self::masked_lambda(
+                        lambda,
+                        self.activity_masking,
+                        Self::block_activity(&src),
+                        mean_activity,
+                    );
+                    let (mut q, qii) = if nqis == 1 {
+                        (quantize_block(&dqc, dc_mat, &ac_mats[0][pli]), 0u8)
+                    } else {
+                        let mut best_q = [0i16; 64];
+                        let mut best_qii = 0u8;
+                        let mut best_cost = u64::MAX;
+                        for (cand, ac) in ac_mats.iter().enumerate() {
+                            let qc = quantize_block(&dqc, dc_mat, &ac[pli]);
+                            // Reconstruct exactly as the decoder will and take
+                            // the delivered SSD against the source block.
+                            let dqc_rec = dequantize_block(&qc, dc_mat, &ac[pli]);
+                            let rec = frame_pipeline::inverse_dct_block(&dqc_rec);
+                            let mut ssd = 0u64;
+                            for r in 0..8 {
+                                for c in 0..8 {
+                                    let pv = (pred[r][c] as i32 + rec[r][c] as i32).clamp(0, 255);
+                                    let d = src[r][c] as i32 - pv;
+                                    ssd += (d * d) as u64;
+                                }
+                            }
+                            let bits = costs_in_use
+                                .block_bits(&qc)
+                                .unwrap_or(TokenBitCosts::OVERFLOW_BITS);
+                            let cost = ssd + block_lambda.saturating_mul(u64::from(bits));
+                            if cost < best_cost {
+                                best_cost = cost;
+                                best_q = qc;
+                                best_qii = cand as u8;
+                            }
+                        }
+                        (best_q, best_qii)
+                    };
+                    // Rate-distortion-optimized quantization: refine the AC
+                    // levels of the winning spelling against the measured
+                    // token plan (DC untouched — it feeds the §7.8 prediction
+                    // chain). Runs before the skip decision, which then judges
+                    // the refined spelling.
+                    rdoq_refine(
+                        &mut q,
+                        &dqc,
+                        &ac_mats[qii as usize][pli],
+                        costs_in_use,
+                        lambda,
+                    );
+
+                    // A block whose quantized residual is all-zero is uncoded
+                    // (unless the macro block's mode forces it coded — any
+                    // non-zero-MV INTER_MV / INTER_GOLDEN_* / INTRA macro block,
+                    // see `force_coded_for`; an all-zero forced-coded block
+                    // reconstructs as the exact predictor, so forcing it is
+                    // still bit-faithful). Uncoded blocks keep the default
+                    // selector 0 (they never reach the §7.6 stream).
+                    let any_nonzero = q.iter().any(|&v| v != 0);
+                    let mut coded = any_nonzero || force_coded;
+
+                    // Rate-distortion skip decision. For an INTER_NOMV macro
+                    // block the decoder's uncoded path (§7.9.4 step 2(e)) copies
+                    // the zero-MV colocated previous reference — exactly `pred`
+                    // here — so *skipping* a block with a non-zero quantized
+                    // residual is a legal spelling whose delivered reconstruction
+                    // is the bare predictor. Score both spellings by the same
+                    // Lagrangian the mode decision uses — skip at
+                    // `SSD(src, pred)` and zero token bits, code at
+                    // `SSD(src, clamp(pred + rec)) + λ·bits` — and keep the
+                    // cheaper one. A near-noise residual whose tokens buy almost
+                    // no distortion reduction is dropped (a pure rate win); any
+                    // residual that pays for itself is kept. Ties keep the coded
+                    // spelling (equal cost, and the coded block's loop-filter
+                    // edges then behave exactly as before this decision existed).
+                    if coded && !force_coded && any_nonzero {
+                        let dqc_rec = dequantize_block(&q, dc_mat, &ac_mats[qii as usize][pli]);
+                        let rec = frame_pipeline::inverse_dct_block(&dqc_rec);
+                        let mut ssd_coded = 0u64;
+                        let mut ssd_skip = 0u64;
+                        for r in 0..8 {
+                            for c in 0..8 {
+                                let s = src[r][c] as i32;
                                 let pv = (pred[r][c] as i32 + rec[r][c] as i32).clamp(0, 255);
-                                let d = src[r][c] as i32 - pv;
-                                ssd += (d * d) as u64;
+                                let dc = s - pv;
+                                ssd_coded += (dc * dc) as u64;
+                                let ds = s - pred[r][c] as i32;
+                                ssd_skip += (ds * ds) as u64;
                             }
                         }
                         let bits = costs_in_use
-                            .block_bits(&qc)
+                            .block_bits(&q)
                             .unwrap_or(TokenBitCosts::OVERFLOW_BITS);
-                        let cost = ssd + block_lambda.saturating_mul(u64::from(bits));
-                        if cost < best_cost {
-                            best_cost = cost;
-                            best_q = qc;
-                            best_qii = cand as u8;
+                        let cost_coded =
+                            ssd_coded.saturating_add(lambda.saturating_mul(u64::from(bits)));
+                        if ssd_skip < cost_coded {
+                            coded = false;
                         }
                     }
-                    (best_q, best_qii)
-                };
-                // Rate-distortion-optimized quantization: refine the AC
-                // levels of the winning spelling against the measured
-                // token plan (DC untouched — it feeds the §7.8 prediction
-                // chain). Runs before the skip decision, which then judges
-                // the refined spelling.
-                rdoq_refine(
-                    &mut q,
-                    &dqc,
-                    &ac_mats[qii as usize][pli],
-                    costs_in_use,
-                    lambda,
-                );
 
-                // A block whose quantized residual is all-zero is uncoded
-                // (unless the macro block's mode forces it coded — any
-                // non-zero-MV INTER_MV / INTER_GOLDEN_* / INTRA macro block,
-                // see `force_coded_for`; an all-zero forced-coded block
-                // reconstructs as the exact predictor, so forcing it is
-                // still bit-faithful). Uncoded blocks keep the default
-                // selector 0 (they never reach the §7.6 stream).
-                let any_nonzero = q.iter().any(|&v| v != 0);
-                let mut coded = any_nonzero || force_coded;
-
-                // Rate-distortion skip decision. For an INTER_NOMV macro
-                // block the decoder's uncoded path (§7.9.4 step 2(e)) copies
-                // the zero-MV colocated previous reference — exactly `pred`
-                // here — so *skipping* a block with a non-zero quantized
-                // residual is a legal spelling whose delivered reconstruction
-                // is the bare predictor. Score both spellings by the same
-                // Lagrangian the mode decision uses — skip at
-                // `SSD(src, pred)` and zero token bits, code at
-                // `SSD(src, clamp(pred + rec)) + λ·bits` — and keep the
-                // cheaper one. A near-noise residual whose tokens buy almost
-                // no distortion reduction is dropped (a pure rate win); any
-                // residual that pays for itself is kept. Ties keep the coded
-                // spelling (equal cost, and the coded block's loop-filter
-                // edges then behave exactly as before this decision existed).
-                if coded && !force_coded && any_nonzero {
-                    let dqc_rec = dequantize_block(&q, dc_mat, &ac_mats[qii as usize][pli]);
-                    let rec = inverse_dct_2d(&dqc_rec);
-                    let mut ssd_coded = 0u64;
-                    let mut ssd_skip = 0u64;
-                    for r in 0..8 {
-                        for c in 0..8 {
-                            let s = src[r][c] as i32;
-                            let pv = (pred[r][c] as i32 + rec[r][c] as i32).clamp(0, 255);
-                            let dc = s - pv;
-                            ssd_coded += (dc * dc) as u64;
-                            let ds = s - pred[r][c] as i32;
-                            ssd_skip += (ds * ds) as u64;
-                        }
-                    }
-                    let bits = costs_in_use
-                        .block_bits(&q)
-                        .unwrap_or(TokenBitCosts::OVERFLOW_BITS);
-                    let cost_coded =
-                        ssd_coded.saturating_add(lambda.saturating_mul(u64::from(bits)));
-                    if ssd_skip < cost_coded {
-                        coded = false;
-                    }
-                }
-
-                if coded {
+                    Ok(coded.then_some((q, qii)))
+                });
+            for (bi, block) in coded_blocks.into_iter().enumerate() {
+                if let Some((q, qii)) = block? {
                     bcoded[bi] = 1;
                     coeffs[bi] = q;
                     qiis[bi] = qii;
@@ -15546,6 +15658,52 @@ impl FrameEncoder {
         seeds: &[MotionVector],
         lambda_sad: u32,
     ) -> (MotionVector, u32) {
+        self.macro_block_mv_search(frame, refs, mbi, which, seeds, lambda_sad, None)
+    }
+
+    /// Second-chance pass for a searched vector: keep `current` unless
+    /// one of `candidates` (vectors that won elsewhere in the frame)
+    /// has a strictly lower priced cost for this macro block, in which
+    /// case that candidate is adopted and refined to half-pixel
+    /// accuracy. No descent is run — the candidates are the search.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn adopt_better_macro_block_mv(
+        &self,
+        frame: &SourceFrame,
+        refs: &ReferencePlaneSet<'_>,
+        mbi: usize,
+        which: ReferenceFrame,
+        current: MotionVector,
+        candidates: &[MotionVector],
+        lambda_sad: u32,
+    ) -> MotionVector {
+        self.macro_block_mv_search(
+            frame,
+            refs,
+            mbi,
+            which,
+            candidates,
+            lambda_sad,
+            Some(current),
+        )
+        .0
+    }
+
+    /// The macro-block motion estimator behind
+    /// [`Self::search_macro_block_mv_seeded_priced`] (`keep = None`:
+    /// seeded step search plus half-pixel refinement) and
+    /// [`Self::adopt_better_macro_block_mv`] (`keep = Some(current)`).
+    #[allow(clippy::too_many_arguments)]
+    fn macro_block_mv_search(
+        &self,
+        frame: &SourceFrame,
+        refs: &ReferencePlaneSet<'_>,
+        mbi: usize,
+        which: ReferenceFrame,
+        seeds: &[MotionVector],
+        lambda_sad: u32,
+        keep: Option<MotionVector>,
+    ) -> (MotionVector, u32) {
         let g = &self.geometry;
         let refp = match refs.pick(which, 0) {
             Ok(p) => p,
@@ -15608,6 +15766,32 @@ impl FrameEncoder {
                 None => u32::MAX,
             }
         };
+        // Each vector is priced once (see `ProbedVectors`).
+        let probed = std::cell::RefCell::new(ProbedVectors::new());
+        let cost_for = |mv: MotionVector, limit: u32| -> u32 {
+            if probed.borrow_mut().first_visit(mv) {
+                cost_for(mv, limit)
+            } else {
+                u32::MAX
+            }
+        };
+        if let Some(current) = keep {
+            let mut best_mv = current;
+            let mut best_cost = cost_for(current, u32::MAX);
+            let mut moved = false;
+            for &cand in seeds {
+                let cost = cost_for(cand, best_cost);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_mv = cand;
+                    moved = true;
+                }
+            }
+            if moved {
+                best_mv = refine_half_pixel_mv(best_mv, best_cost, cost_for).0;
+            }
+            return (best_mv, sad_for(best_mv));
+        }
         // Seeded four-step whole-pixel descent, zero-biased: strict
         // improvement required to move off the zero vector.
         let (best_mv, best_cost) = whole_pixel_step_search_seeded(seeds, cost_for);
@@ -15633,7 +15817,7 @@ impl FrameEncoder {
         refs: &ReferencePlaneSet<'_>,
         bi: usize,
     ) -> MotionVector {
-        self.search_luma_block_mv_seeded_priced(frame, refs, bi, &[], 0)
+        self.search_luma_block_mv_seeded_priced(frame, refs, bi, &[], 0, false)
     }
 
     /// [`FrameEncoder::search_luma_block_mv`] with predictor seeding
@@ -15653,6 +15837,7 @@ impl FrameEncoder {
         bi: usize,
         seeds: &[MotionVector],
         lambda_sad: u32,
+        local_only: bool,
     ) -> MotionVector {
         let g = &self.geometry;
         let refp = match refs.pick(ReferenceFrame::Previous, 0) {
@@ -15682,6 +15867,30 @@ impl FrameEncoder {
                 None => u32::MAX,
             }
         };
+        // Each vector is priced once (see `ProbedVectors`).
+        let probed = std::cell::RefCell::new(ProbedVectors::new());
+        let cost_for = |mv: MotionVector, limit: u32| -> u32 {
+            if probed.borrow_mut().first_visit(mv) {
+                cost_for(mv, limit)
+            } else {
+                u32::MAX
+            }
+        };
+        if local_only {
+            // Start from the best of zero and the seeds and refine
+            // locally: a block's vector is a small departure from its
+            // macro block's, not an independent motion.
+            let mut best_mv = MotionVector::ZERO;
+            let mut best_cost = cost_for(MotionVector::ZERO, u32::MAX);
+            for &seed in seeds {
+                let cost = cost_for(seed, best_cost);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_mv = seed;
+                }
+            }
+            return refine_half_pixel_mv(best_mv, best_cost, cost_for).0;
+        }
         // Seeded four-step whole-pixel descent, as
         // `search_macro_block_mv_seeded_priced`.
         let (best_mv, best_cost) = whole_pixel_step_search_seeded(seeds, cost_for);
@@ -15763,7 +15972,7 @@ impl FrameEncoder {
                 residual[r][c] = src[r][c] - pred[r][c] as i16;
             }
         }
-        let dqc_fwd = forward_dct_2d(&residual);
+        let dqc_fwd = frame_pipeline::forward_dct_block(&residual);
         let q = quantize_block(&dqc_fwd, &qmats[pli], &qmats[pli]);
         let any_nonzero = q.iter().any(|&v| v != 0);
         let coded = any_nonzero || force_coded;
@@ -15773,7 +15982,7 @@ impl FrameEncoder {
         // own quantized coefficients and inverse-transforms them.
         let recon_res = if coded {
             let dqc_rec = dequantize_block(&q, &qmats[pli], &qmats[pli]);
-            inverse_dct_2d(&dqc_rec)
+            frame_pipeline::inverse_dct_block(&dqc_rec)
         } else {
             [[0i16; 8]; 8]
         };
@@ -15839,8 +16048,11 @@ impl FrameEncoder {
     /// folds in the per-mode header rate (the §7.4 mode code plus, for an
     /// explicit-MV mode, the §7.5 `MVMODE = 1` fixed-length components).
     /// The Lagrangian cost is `D + λ·R`.
+    /// Distortion and rate (token bits plus the §7.4 mode code, no
+    /// motion-vector bits) of coding macro block `mbi` in the uniform
+    /// mode `mode` with vector `mv`.
     #[allow(clippy::too_many_arguments)]
-    fn mb_uniform_mode_cost(
+    pub(crate) fn mb_uniform_mode_parts(
         &self,
         frame: &SourceFrame,
         refs: &ReferencePlaneSet<'_>,
@@ -15850,8 +16062,7 @@ impl FrameEncoder {
         mode: MacroBlockMode,
         mv: MotionVector,
         lambda: u64,
-        mv_bits: u32,
-    ) -> Result<u64, Error> {
+    ) -> Result<(u64, u32), Error> {
         let g = &self.geometry;
         let force_coded = !matches!(mode, MacroBlockMode::InterNoMv);
         let refframe = reference_frame_for_mb_mode(mode);
@@ -15897,15 +16108,13 @@ impl FrameEncoder {
         }
 
         // Header rate: the §7.4 mode code (~3 bits in the encoder's
-        // MSCHEME = 7 direct scheme) plus the caller-supplied §7.5
-        // explicit-MV bit charge. The caller predicts whether an
-        // `INTER_MV` candidate will recode to a zero-MV-bit
-        // `INTER_MV_LAST` / `INTER_MV_LAST2` mode (matching the running
-        // §7.5.2 predictor) and passes `0`, or the vector's Table 7.23
-        // (`MVMODE = 0`) length otherwise.
-        rate += 3 + mv_bits;
+        // MSCHEME = 7 direct scheme). The §7.5 explicit-MV bits are
+        // the caller's to add: whether an `INTER_MV` vector re-spells
+        // as a zero-MV-bit `INTER_MV_LAST` / `INTER_MV_LAST2` depends
+        // on the running §7.5.2 predictors.
+        rate += 3;
 
-        Ok(distortion + lambda.saturating_mul(rate as u64))
+        Ok((distortion, rate))
     }
 
     /// Rate-distortion cost of coding one block INTRA inside an inter
@@ -15936,11 +16145,11 @@ impl FrameEncoder {
                 residual[r][c] = src[r][c] - 128;
             }
         }
-        let dqc_fwd = forward_dct_2d(&residual);
+        let dqc_fwd = frame_pipeline::forward_dct_block(&residual);
         let q = quantize_block(&dqc_fwd, &qmats_intra[pli], &qmats_intra[pli]);
 
         let dqc_rec = dequantize_block(&q, &qmats_intra[pli], &qmats_intra[pli]);
-        let recon_res = inverse_dct_2d(&dqc_rec);
+        let recon_res = frame_pipeline::inverse_dct_block(&dqc_rec);
         let mut ssd = 0u64;
         for r in 0..8 {
             for c in 0..8 {
@@ -15991,28 +16200,44 @@ impl FrameEncoder {
         Ok(distortion + lambda.saturating_mul(rate as u64))
     }
 
-    /// Evaluate the rate-distortion cost of coding one macro block in
-    /// `INTER_MV_FOUR` mode: an independent previous-reference vector per
-    /// luma block, with each chroma block carrying the §7.5.2 averaged
-    /// vector for the pixel format.
+    /// The four per-luma-block vectors an `INTER_MV_FOUR` spelling of
+    /// macro block `mbi` would carry, in raster `[A, B, C, D]` order.
     ///
-    /// Returns the Lagrangian cost `D + λ·R` together with the four
-    /// per-luma-block vectors (raster `[A, B, C, D]`) that produced it, so
-    /// the [`MotionPlan::RateDistortion`] decision can fold four-MV into
-    /// the same candidate set as the uniform modes and, when it wins, hand
-    /// those vectors straight to the per-block encode table.
-    ///
-    /// The distortion is summed over the macro block's luma blocks (each
-    /// scored with its own searched vector) and its chroma blocks (each
-    /// scored with the averaged vector), through the same
-    /// forward-quantize → reconstruct → SSD path [`block_rd_cost`] runs for
-    /// the uniform modes — so a four-MV candidate is judged on delivered
-    /// fidelity, not a pre-quantization SAD proxy. Every block is always
-    /// coded (the §7.9.4 uncoded path would copy the wrong zero-MV
-    /// predictor), so the rate folds in the §7.4 mode code plus one §7.5
-    /// `MVMODE = 1` explicit vector per luma block (12 bits each).
+    /// Each block is searched on its own (the per-block estimator),
+    /// priced for its explicit vector bits. A block covers a quarter of
+    /// the macro block's samples, so its SAD-domain rate penalty is
+    /// half the macro block's (SAD scales with the square root of the
+    /// sample count at a given error level). With `seeds` the search
+    /// starts from the best of zero and the seeds and only refines
+    /// locally; without, it is the full step search from zero.
+    pub(crate) fn mb_four_mv_vectors(
+        &self,
+        frame: &SourceFrame,
+        refs: &ReferencePlaneSet<'_>,
+        mbi: usize,
+        seeds: &[MotionVector],
+        lambda_sad: u32,
+    ) -> [MotionVector; 4] {
+        let abcd = self.geometry.macro_block_to_luma_blocks[mbi];
+        abcd.map(|bi| {
+            self.search_luma_block_mv_seeded_priced(
+                frame,
+                refs,
+                bi as usize,
+                seeds,
+                lambda_sad / 2,
+                !seeds.is_empty(),
+            )
+        })
+    }
+
+    /// Rate-distortion cost of coding macro block `mbi` as
+    /// `INTER_MV_FOUR` with the luma vectors `luma`
+    /// ([`Self::mb_four_mv_vectors`]): every block forced coded, chroma
+    /// on the §7.5.2 averaged vectors, the mode code plus four explicit
+    /// vectors in the header rate.
     #[allow(clippy::too_many_arguments)]
-    fn mb_four_mv_cost(
+    pub(crate) fn mb_four_mv_cost(
         &self,
         frame: &SourceFrame,
         refs: &ReferencePlaneSet<'_>,
@@ -16020,48 +16245,10 @@ impl FrameEncoder {
         costs: &TokenBitCosts,
         mbi: usize,
         lambda: u64,
-        seeds: &[MotionVector],
-        lambda_sad: u32,
-    ) -> Result<(u64, [MotionVector; 4]), Error> {
+        luma: [MotionVector; 4],
+    ) -> Result<u64, Error> {
         let g = &self.geometry;
         let abcd = g.macro_block_to_luma_blocks[mbi];
-        // Per-luma-block search (the same per-block estimator
-        // `MotionPlan::SearchFourMv` uses), seeded with the macro
-        // block's established vectors and priced for its explicit
-        // per-block MV bits. A block covers a quarter of the macro
-        // block's samples, so its SAD-domain rate penalty is half the
-        // macro block's (SAD scales with the square root of the
-        // sample count at a given error level).
-        let luma = [
-            self.search_luma_block_mv_seeded_priced(
-                frame,
-                refs,
-                abcd[0] as usize,
-                seeds,
-                lambda_sad / 2,
-            ),
-            self.search_luma_block_mv_seeded_priced(
-                frame,
-                refs,
-                abcd[1] as usize,
-                seeds,
-                lambda_sad / 2,
-            ),
-            self.search_luma_block_mv_seeded_priced(
-                frame,
-                refs,
-                abcd[2] as usize,
-                seeds,
-                lambda_sad / 2,
-            ),
-            self.search_luma_block_mv_seeded_priced(
-                frame,
-                refs,
-                abcd[3] as usize,
-                seeds,
-                lambda_sad / 2,
-            ),
-        ];
 
         let mut distortion = 0u64;
         let mut rate = 0u32;
@@ -16111,7 +16298,7 @@ impl FrameEncoder {
         // four vectors are transmitted, each at its Table 7.23 length).
         rate += 3 + luma.iter().map(|&mv| mv_huffman_bits(mv)).sum::<u32>();
 
-        Ok((distortion + lambda.saturating_mul(rate as u64), luma))
+        Ok(distortion + lambda.saturating_mul(rate as u64))
     }
 }
 
@@ -16201,7 +16388,10 @@ impl TokenBitCosts {
     /// code length plus the exact extra-bits payload per token. Returns
     /// `None` when a coefficient overflows the token alphabet or a
     /// token has no leaf in its group.
-    fn block_bits(&self, coeffs_zz: &[i16; 64]) -> Option<u32> {
+    /// [`TokenBitCosts::block_bits`] computed from the materialised
+    /// token plan — the definition the direct walk is tested against.
+    #[cfg(test)]
+    fn block_bits_planned(&self, coeffs_zz: &[i16; 64]) -> Option<u32> {
         let mut plan = BlockTokenPlan::EMPTY;
         plan_block_tokens_into(coeffs_zz, &mut plan)?;
         let mut ti: u8 = 0;
@@ -16213,12 +16403,115 @@ impl TokenBitCosts {
                 return None;
             }
             bits += u32::from(len);
-            for k in 0..pt.n_extra as usize {
-                bits += u32::from(pt.extra[k].1);
+            for extra in pt.extra.iter().take(pt.n_extra as usize) {
+                bits += u32::from(extra.1);
             }
             ti = ti.saturating_add(pt.advance).min(63);
         }
         Some(bits)
+    }
+
+    /// Table 7.42 Huffman group of the token starting at index `ti`
+    /// (an index of 64 — a block that ran to the end — prices like 63).
+    #[inline(always)]
+    fn group_of(ti: usize) -> usize {
+        const GROUP_OF_TI: [u8; 64] = {
+            let mut out = [4u8; 64];
+            let mut ti = 0;
+            while ti < 28 {
+                out[ti] = match ti {
+                    0 => 0,
+                    1..=5 => 1,
+                    6..=14 => 2,
+                    _ => 3,
+                };
+                ti += 1;
+            }
+            out
+        };
+        GROUP_OF_TI[ti.min(63)] as usize
+    }
+
+    /// Price of one token (code length plus `extra` payload bits) at
+    /// token index `ti`; `None` when no table of the group codes it.
+    #[inline(always)]
+    fn token_bits(&self, ti: usize, token: usize, extra: u32) -> Option<u32> {
+        let len = self.min_len[Self::group_of(ti)][token];
+        (len != u8::MAX).then(|| u32::from(len) + extra)
+    }
+
+    /// Bits of the closing EOB token of a block whose last coded
+    /// coefficient ends just before token index `ti`.
+    #[inline(always)]
+    fn eob_bits(&self, ti: usize) -> Option<u32> {
+        self.token_bits(ti, 0, 0)
+    }
+
+    /// Bits spent on one non-zero coefficient `v` together with the
+    /// `run` zeros before it, the first of which sits at token index
+    /// `start` — exactly the token(s) `plan_block_tokens_into` spells
+    /// for that stretch. A block's token bits are the sum of these
+    /// terms over its non-zero coefficients plus [`Self::eob_bits`]:
+    /// the greedy walk restarts after every non-zero coefficient, so
+    /// each term depends only on its own run, value and start index.
+    #[inline(always)]
+    fn term_bits(&self, start: usize, run: usize, v: i16) -> Option<u32> {
+        // (token, extra bits) of a lone coefficient
+        // (`plan_single_coefficient`).
+        let lone = |v: i16| -> Option<(usize, u32)> {
+            Some(match v.unsigned_abs() {
+                1 => (if v > 0 { 9 } else { 10 }, 0),
+                2 => (if v > 0 { 11 } else { 12 }, 0),
+                mag @ 3..=6 => (10 + mag as usize, 1),
+                7..=8 => (17, 2),
+                9..=12 => (18, 3),
+                13..=20 => (19, 4),
+                21..=36 => (20, 5),
+                37..=68 => (21, 6),
+                69..=580 => (22, 10),
+                _ => return None,
+            })
+        };
+        if run == 0 {
+            let (token, extra) = lone(v)?;
+            return self.token_bits(start, token, extra);
+        }
+        let mag = v.unsigned_abs();
+        if mag == 1 && run <= 17 {
+            let (token, extra) = match run {
+                1..=5 => (22 + run, 1),
+                6..=9 => (28, 3),
+                _ => (29, 4),
+            };
+            self.token_bits(start, token, extra)
+        } else if (2..=3).contains(&mag) && run == 1 {
+            self.token_bits(start, 30, 2)
+        } else if (2..=3).contains(&mag) && (2..=3).contains(&run) {
+            self.token_bits(start, 31, 3)
+        } else {
+            // A pure zero-run token, then the coefficient on its own.
+            let (token, extra) = lone(v)?;
+            let zeros = if run <= 8 {
+                self.token_bits(start, 7, 3)?
+            } else {
+                self.token_bits(start, 8, 6)?
+            };
+            Some(zeros + self.token_bits(start + run, token, extra)?)
+        }
+    }
+
+    fn block_bits(&self, coeffs_zz: &[i16; 64]) -> Option<u32> {
+        // The token walk of `plan_block_tokens_into`, priced term by
+        // term instead of materialising the plan.
+        let mut bits = 0u32;
+        let mut start = 0usize;
+        for (ti, &v) in coeffs_zz.iter().enumerate() {
+            if v != 0 {
+                bits += self.term_bits(start, ti - start, v)?;
+                start = ti + 1;
+            }
+        }
+        Some(bits + self.eob_bits(start)?)
     }
 }
 
@@ -16264,6 +16557,175 @@ impl TokenBitCosts {
 /// This is a pure encoder decision: the emitted tokens are ordinary
 /// §7.7 spellings of the refined coefficients.
 fn rdoq_refine(
+    q: &mut [i16; 64],
+    dqc_nat: &[i16; 64],
+    qmat_ac: &QuantizationMatrix,
+    costs: &TokenBitCosts,
+    lambda: u64,
+) {
+    const RDOQ_SSE_NUM: u64 = 1;
+    const RDOQ_SSE_DEN: u64 = 16;
+    /// "No coefficient" marker in the non-zero position links.
+    const NONE: u8 = u8::MAX;
+
+    let Some(base_bits) = costs.block_bits(q) else {
+        return;
+    };
+    // Natural-order index for each zig-zag slot.
+    const NAT_OF_ZZ: [u8; 64] = {
+        let mut out = [0u8; 64];
+        let mut ci = 0;
+        while ci < 64 {
+            out[ZIGZAG_NATURAL_TO_ZIGZAG[ci] as usize] = ci as u8;
+            ci += 1;
+        }
+        out
+    };
+    // Squared reconstruction error of AC slot `zzi` at level `lvl`,
+    // in dequantized-coefficient units.
+    let err2 = |zzi: usize, lvl: i16| -> u64 {
+        let ci = NAT_OF_ZZ[zzi] as usize;
+        let step = qmat_ac.values[ci] as i64;
+        let rec = (lvl as i64 * step).clamp(-32768, 32767);
+        let d = dqc_nat[ci] as i64 - rec;
+        (d * d) as u64
+    };
+    let cost_of = |d_coef: u64, bits: u32| -> u64 {
+        (d_coef * RDOQ_SSE_NUM / RDOQ_SSE_DEN)
+            .saturating_add(lambda.saturating_mul(u64::from(bits)))
+    };
+    let mut cur_d: u64 = (1..64).map(|zzi| err2(zzi, q[zzi])).sum();
+    let mut cur_bits = base_bits;
+    let mut cur_cost = cost_of(cur_d, cur_bits);
+
+    // A block's token bits are a sum of one term per non-zero
+    // coefficient (its preceding zero run and itself) plus the closing
+    // EOB (`TokenBitCosts::term_bits`), so every candidate below is
+    // priced by exchanging the terms it touches rather than by
+    // re-walking the block. Links over the non-zero positions give
+    // each coefficient its neighbours; `prefix[zzi]` is the bit total
+    // of the terms strictly before `zzi`.
+    let mut prev_nz = [NONE; 64];
+    let mut next_nz = [NONE; 64];
+    let mut prefix = [0u32; 64];
+    {
+        let mut last = NONE;
+        let mut acc = 0u32;
+        for zzi in 0..64 {
+            prefix[zzi] = acc;
+            if q[zzi] != 0 {
+                let start = if last == NONE { 0 } else { last as usize + 1 };
+                // `base_bits` exists, so every term of `q` does.
+                acc += costs.term_bits(start, zzi - start, q[zzi]).unwrap_or(0);
+                prev_nz[zzi] = last;
+                if last != NONE {
+                    next_nz[last as usize] = zzi as u8;
+                }
+                last = zzi as u8;
+            }
+        }
+    }
+    let start_of = |prev: u8| -> usize { if prev == NONE { 0 } else { prev as usize + 1 } };
+
+    // --- Stage 1: end-of-block position search. --------------------
+    // Zeroing every AC coefficient from `zzi` on leaves the terms
+    // before `zzi` untouched and closes the block right after the
+    // previous non-zero coefficient.
+    {
+        let mut tail_d = cur_d;
+        // (zzi, cost, bits) of the best truncation found so far.
+        let mut best: Option<(usize, u64, u32)> = None;
+        for zzi in (1..64).rev() {
+            if q[zzi] == 0 {
+                continue;
+            }
+            tail_d = tail_d - err2(zzi, q[zzi]) + err2(zzi, 0);
+            let Some(eob) = costs.eob_bits(start_of(prev_nz[zzi])) else {
+                break;
+            };
+            let bits = prefix[zzi] + eob;
+            let c = cost_of(tail_d, bits);
+            if c < cur_cost && best.is_none_or(|(_, bc, _)| c < bc) {
+                best = Some((zzi, c, bits));
+                cur_d = tail_d;
+            }
+        }
+        if let Some((zzi, c, bits)) = best {
+            for slot in q.iter_mut().skip(zzi) {
+                *slot = 0;
+            }
+            if prev_nz[zzi] != NONE {
+                next_nz[prev_nz[zzi] as usize] = NONE;
+            }
+            cur_cost = c;
+            cur_bits = bits;
+        }
+    }
+
+    // --- Stage 2: per-coefficient magnitude lowering. ---------------
+    for _pass in 0..2 {
+        let mut changed = false;
+        for zzi in (1..64).rev() {
+            let old = q[zzi];
+            if old == 0 {
+                continue;
+            }
+            let lower = if old > 0 { old - 1 } else { old + 1 };
+            let start = start_of(prev_nz[zzi]);
+            // The coefficient's own term is being replaced either way.
+            let own = costs.term_bits(start, zzi - start, old).unwrap_or(0);
+            let next = next_nz[zzi];
+            let new_bits = if lower != 0 {
+                costs
+                    .term_bits(start, zzi - start, lower)
+                    .map(|t| cur_bits - own + t)
+            } else if next != NONE {
+                // The coefficient disappears: the next non-zero one
+                // inherits its zero run.
+                let n = next as usize;
+                let was = costs.term_bits(zzi + 1, n - zzi - 1, q[n]).unwrap_or(0);
+                costs
+                    .term_bits(start, n - start, q[n])
+                    .map(|t| cur_bits - own - was + t)
+            } else {
+                // It was the last one: the EOB moves forward.
+                let was = costs.eob_bits(zzi + 1).unwrap_or(0);
+                costs.eob_bits(start).map(|e| cur_bits - own - was + e)
+            };
+            let Some(new_bits) = new_bits else {
+                continue;
+            };
+            let new_d = cur_d - err2(zzi, old) + err2(zzi, lower);
+            let new_cost = cost_of(new_d, new_bits);
+            if new_cost < cur_cost {
+                q[zzi] = lower;
+                cur_cost = new_cost;
+                cur_d = new_d;
+                cur_bits = new_bits;
+                changed = true;
+                if lower == 0 {
+                    // Unlink the vanished coefficient.
+                    let prev = prev_nz[zzi];
+                    if prev != NONE {
+                        next_nz[prev as usize] = next;
+                    }
+                    if next != NONE {
+                        prev_nz[next as usize] = prev;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// [`rdoq_refine`] as originally written: every candidate priced by
+/// re-walking the whole block. The exchange-of-terms version above
+/// must make exactly the same decisions.
+#[cfg(test)]
+fn rdoq_refine_reference(
     q: &mut [i16; 64],
     dqc_nat: &[i16; 64],
     qmat_ac: &QuantizationMatrix,
@@ -16397,6 +16859,38 @@ fn luma_block_sad_bounded(
     limit: u32,
 ) -> Option<u32> {
     let (mv1, mv2) = split_motion_vector_per_axis(mv.x as i32, mv.y as i32, 2, 2)?;
+    // When both predictor footprints lie inside the plane, read the
+    // reference rows in place: a candidate abandoned after its first
+    // rows never pays for the rest of its predictor.
+    let (w, h) = (refp.rpw as i32, refp.rph as i32);
+    let origin = |m: MotionVector| -> Option<usize> {
+        let (x, y) = (bx as i32 + m.x as i32, by as i32 + m.y as i32);
+        (x >= 0 && y >= 0 && x + 8 <= w && y + 8 <= h).then(|| (y * w + x) as usize)
+    };
+    if let (Some(o1), Some(o2)) = (origin(mv1), origin(mv2)) {
+        let stride = w as usize;
+        let mut sad = 0u32;
+        for (j, srow) in src.iter().enumerate() {
+            let r1: &[u8; 8] = refp.samples[o1 + j * stride..o1 + j * stride + 8]
+                .try_into()
+                .expect("8-sample row");
+            let r2: &[u8; 8] = refp.samples[o2 + j * stride..o2 + j * stride + 8]
+                .try_into()
+                .expect("8-sample row");
+            let mut row = 0u32;
+            for i in 0..8 {
+                // (a + b) >> 1 is a itself when both rows coincide
+                // (the whole-pixel case).
+                let p = (i16::from(r1[i]) + i16::from(r2[i])) >> 1;
+                row += u32::from((srow[i] - p).unsigned_abs());
+            }
+            sad += row;
+            if sad >= limit {
+                return None;
+            }
+        }
+        return Some(sad);
+    }
     let pred = if mv1 == mv2 {
         compute_whole_pixel_predictor(refp, bx, by, mv1)
     } else {
@@ -16412,6 +16906,34 @@ fn luma_block_sad_bounded(
         }
     }
     Some(sad)
+}
+
+/// The set of motion vectors one search has already priced.
+///
+/// The step search and the half-pixel refinement revisit vectors
+/// (overlapping probe rings, a refinement step landing back on an
+/// earlier candidate). A vector that was priced once can never win
+/// later — the running best only improves, and a candidate must beat
+/// it strictly — so re-pricing is skipped by reporting "no better".
+struct ProbedVectors([u64; 63]);
+
+impl ProbedVectors {
+    fn new() -> Self {
+        Self([0u64; 63])
+    }
+
+    /// Record `mv`; `true` the first time it is seen. Vectors outside
+    /// the §7.5 component range `-31..=31` are never recorded.
+    fn first_visit(&mut self, mv: MotionVector) -> bool {
+        let (x, y) = (mv.x as i32 + 31, mv.y as i32 + 31);
+        if !(0..63).contains(&x) || !(0..63).contains(&y) {
+            return true;
+        }
+        let bit = 1u64 << y;
+        let seen = self.0[x as usize] & bit != 0;
+        self.0[x as usize] |= bit;
+        !seen
+    }
 }
 
 /// Build the §7.9.1 motion-compensated predictor tile for one luma
@@ -16908,8 +17430,8 @@ fn encode_quant_params_inner(w: &mut BitWriter, qp: &QuantizationParameters) -> 
             value: qp.base_matrices.len() as u64,
         });
     }
-    for bmi in 0..nbms as usize {
-        for &v in qp.base_matrices[bmi].iter() {
+    for matrix in qp.base_matrices.iter().take(nbms as usize) {
+        for &v in matrix.iter() {
             w.write_bits(v as u32, 8);
         }
     }
@@ -17403,6 +17925,7 @@ pub const THEORA_CODEC_ID: &str = "theora";
 /// upward, so emitting top-down raster is a row reversal: row `y` of the
 /// output is row `h - 1 - y` of the stored plane. The plane is tightly
 /// packed (`width` bytes per row).
+#[cfg(test)]
 fn plane_to_top_down(samples: &[u8], dims: PlaneDimensions) -> Vec<u8> {
     let w = dims.width as usize;
     let h = dims.height as usize;
@@ -17414,31 +17937,91 @@ fn plane_to_top_down(samples: &[u8], dims: PlaneDimensions) -> Vec<u8> {
     out
 }
 
-/// Convert a §2.2-cropped display frame into a top-down
-/// [`oxideav_core::VideoFrame`].
-///
-/// The three planes are flipped to top-down raster (`plane_to_top_down`)
-/// and packed with a stride equal to their pixel width — the cropped
-/// planes are already tightly packed at `PICW` / chroma-cropped widths.
-fn cropped_to_video_frame(cropped: &CroppedFrame, pts: Option<i64>) -> oxideav_core::VideoFrame {
+/// Crop one stored plane (lower-left origin, bottom-up rows) to `win`
+/// and emit it top-down in a single pass — the composition of
+/// `crop_plane` and `plane_to_top_down` without the intermediate copy.
+fn crop_plane_top_down(
+    src: &[u8],
+    pli: u8,
+    src_dims: PlaneDimensions,
+    win: CropWindow,
+) -> Result<Vec<u8>, Error> {
+    let src_w = src_dims.width;
+    let src_h = src_dims.height;
+    let expected = (src_w as usize) * (src_h as usize);
+    if src.len() != expected {
+        return Err(Error::CropPlaneLenMismatch {
+            pli,
+            got: src.len(),
+            expected,
+        });
+    }
+    if win.x.checked_add(win.w).is_none_or(|e| e > src_w)
+        || win.y.checked_add(win.h).is_none_or(|e| e > src_h)
+    {
+        return Err(Error::CropRegionOutOfPlane {
+            pli,
+            x: win.x,
+            y: win.y,
+            w: win.w,
+            h: win.h,
+            plane_w: src_w,
+            plane_h: src_h,
+        });
+    }
+    let stride = src_w as usize;
+    let w = win.w as usize;
+    let mut out = Vec::with_capacity(w * win.h as usize);
+    for row in (0..win.h as usize).rev() {
+        let base = (win.y as usize + row) * stride + win.x as usize;
+        out.extend_from_slice(&src[base..base + w]);
+    }
+    Ok(out)
+}
+
+/// The §2.2 display crop of the frame held in the previous-frame slot
+/// of `store`, as a top-down [`oxideav_core::VideoFrame`] — what
+/// [`crop_frame_to_picture_region`] followed by a top-down row flip
+/// produces, in one copy per plane.
+fn reference_to_video_frame(
+    store: &ReferenceFrameStore,
+    ident: &TheoraIdentHeader,
+    pts: Option<i64>,
+) -> Result<oxideav_core::VideoFrame, Error> {
     use oxideav_core::frame::VideoPlane;
-    oxideav_core::VideoFrame {
+    let (sx, sy) = chroma_subsampling_factors(ident.pf);
+    let (lx, ly, lw, lh) = (ident.picx as u32, ident.picy as u32, ident.picw, ident.pich);
+    let luma_win = CropWindow {
+        x: lx,
+        y: ly,
+        w: lw,
+        h: lh,
+    };
+    let (cx, cw) = chroma_crop_axis(lx, lw, sx);
+    let (cy, ch) = chroma_crop_axis(ly, lh, sy);
+    let chroma_win = CropWindow {
+        x: cx,
+        y: cy,
+        w: cw,
+        h: ch,
+    };
+    Ok(oxideav_core::VideoFrame {
         pts,
         planes: vec![
             VideoPlane {
-                stride: cropped.dims_y.width as usize,
-                data: plane_to_top_down(&cropped.samples_y, cropped.dims_y),
+                stride: lw as usize,
+                data: crop_plane_top_down(&store.previous_y, 0, store.dims_y, luma_win)?,
             },
             VideoPlane {
-                stride: cropped.dims_c.width as usize,
-                data: plane_to_top_down(&cropped.samples_cb, cropped.dims_c),
+                stride: cw as usize,
+                data: crop_plane_top_down(&store.previous_cb, 1, store.dims_c, chroma_win)?,
             },
             VideoPlane {
-                stride: cropped.dims_c.width as usize,
-                data: plane_to_top_down(&cropped.samples_cr, cropped.dims_c),
+                stride: cw as usize,
+                data: crop_plane_top_down(&store.previous_cr, 2, store.dims_c, chroma_win)?,
             },
         ],
-    }
+    })
 }
 
 /// Header-decode progress before frame data can be decoded.
@@ -17482,6 +18065,8 @@ pub struct TheoraDecoder {
     state: HeaderState,
     pending: std::collections::VecDeque<oxideav_core::Packet>,
     eof: bool,
+    /// Worker budget handed to the [`FrameDecoder`] (1 = serial).
+    threads: usize,
 }
 
 impl std::fmt::Debug for TheoraDecoder {
@@ -17517,6 +18102,27 @@ impl TheoraDecoder {
             },
             pending: std::collections::VecDeque::new(),
             eof: false,
+            threads: 1,
+        }
+    }
+
+    /// Grant the decoder a worker budget (builder form of
+    /// [`TheoraDecoder::set_threads`]).
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.set_threads(threads);
+        self
+    }
+
+    /// Grant the decoder a worker budget: up to `threads` threads
+    /// reconstruct and loop-filter bands of super-block rows
+    /// concurrently. The default is `1` (serial) and the decoded
+    /// frames are identical at every budget. The same budget arrives
+    /// through
+    /// [`set_execution_context`](oxideav_core::Decoder::set_execution_context).
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.max(1);
+        if let HeaderState::Ready(fd) = &mut self.state {
+            fd.set_threads(self.threads);
         }
     }
 
@@ -17560,7 +18166,8 @@ impl TheoraDecoder {
         // Promote to Ready once ident + setup are both in hand. The
         // comment header is optional for decoding.
         if let (Some(i), Some(s)) = (ident.clone(), setup.clone()) {
-            let fd = FrameDecoder::new(i, *s)?;
+            let mut fd = FrameDecoder::new(i, *s)?;
+            fd.set_threads(self.threads);
             self.state = HeaderState::Ready(Box::new(fd));
         }
         Ok(())
@@ -17626,12 +18233,10 @@ impl oxideav_core::Decoder for TheoraDecoder {
                  identification and §6.4 setup headers",
             ));
         };
-        let decoded = fd
-            .decode_frame(&pkt.data)
+        fd.decode_frame_in_place(&pkt.data)
             .map_err(|e| oxideav_core::Error::invalid(e.to_string()))?;
-        let cropped = crop_frame_to_picture_region(&decoded.frame, fd.ident())
+        let vf = reference_to_video_frame(fd.reference_store(), fd.ident(), pkt.pts)
             .map_err(|e| oxideav_core::Error::invalid(e.to_string()))?;
-        let vf = cropped_to_video_frame(&cropped, pkt.pts);
         Ok(oxideav_core::Frame::Video(vf))
     }
 
@@ -17650,6 +18255,10 @@ impl oxideav_core::Decoder for TheoraDecoder {
         Ok(())
     }
 
+    fn set_execution_context(&mut self, ctx: &oxideav_core::ExecutionContext) {
+        self.set_threads(ctx.threads);
+    }
+
     fn reset(&mut self) -> oxideav_core::Result<()> {
         // Drop queued packets and pending output, but keep the parsed
         // headers / frame geometry: a container seek rewinds the data
@@ -17658,8 +18267,9 @@ impl oxideav_core::Decoder for TheoraDecoder {
         self.pending.clear();
         self.eof = false;
         if let HeaderState::Ready(fd) = &self.state {
-            let fresh = FrameDecoder::new(fd.ident().clone(), fd.setup_tables().clone())
+            let mut fresh = FrameDecoder::new(fd.ident().clone(), fd.setup_tables().clone())
                 .map_err(|e| oxideav_core::Error::invalid(e.to_string()))?;
+            fresh.set_threads(self.threads);
             self.state = HeaderState::Ready(Box::new(fresh));
         }
         Ok(())
@@ -17671,9 +18281,9 @@ impl oxideav_core::Decoder for TheoraDecoder {
 /// otherwise returns a decoder awaiting the headers as leading stream
 /// packets.
 ///
-/// The extradata layout consumed here is the concatenation of the three
-/// header packets each prefixed by a 16-bit big-endian length — the
-/// minimal self-describing packing. When `extradata` is empty the
+/// Two extradata layouts are read (see `split_extradata_headers`): the
+/// three header packets each prefixed by a 16-bit big-endian length, and
+/// the laced form a container hands over (Ogg, Matroska). When `extradata` is empty the
 /// decoder collects the headers from [`Decoder::send_packet`]
 /// (dispatched per the §6.1 type bit), so callers whose container hands
 /// the headers inline still work.
@@ -17681,23 +18291,86 @@ pub fn make_decoder(
     params: &oxideav_core::CodecParameters,
 ) -> oxideav_core::Result<Box<dyn oxideav_core::Decoder>> {
     let mut dec = TheoraDecoder::new(params.codec_id.clone());
-    let ed = &params.extradata;
-    if !ed.is_empty() {
-        let mut off = 0usize;
-        while off + 2 <= ed.len() {
-            let len = ((ed[off] as usize) << 8) | (ed[off + 1] as usize);
-            off += 2;
-            if off + len > ed.len() {
-                return Err(oxideav_core::Error::invalid(
-                    "oxideav-theora: extradata header length runs past the buffer",
-                ));
-            }
-            dec.consume_header_packet(&ed[off..off + len])
-                .map_err(|e| oxideav_core::Error::invalid(e.to_string()))?;
-            off += len;
-        }
+    for pkt in split_extradata_headers(&params.extradata)? {
+        dec.consume_header_packet(pkt)
+            .map_err(|e| oxideav_core::Error::invalid(e.to_string()))?;
     }
     Ok(Box::new(dec))
+}
+
+/// Split [`CodecParameters::extradata`](oxideav_core::CodecParameters)
+/// into the §6 header packets it carries.
+///
+/// Two packings are read:
+///
+/// * the chain this crate's encoder writes — each packet preceded by a
+///   16-bit big-endian length;
+/// * the laced form containers hand over (the Ogg demuxer's gathered
+///   headers, a Matroska `CodecPrivate`): one byte holding the packet
+///   count minus one, then for every packet but the last its size as a
+///   run of `255` bytes closed by a byte below 255, then the packets
+///   back to back.
+///
+/// The laced form is recognised by its first packet: after the size
+/// run it must begin with the §6.1 identification signature (`0x80`
+/// `"theora"`). A length-prefixed chain cannot look like that, since its
+/// first two bytes are the length of a header that is well under
+/// `0x0200` bytes only when the count byte would read 0 or 1 and the
+/// signature would then sit at the wrong offset.
+fn split_extradata_headers(ed: &[u8]) -> oxideav_core::Result<Vec<&[u8]>> {
+    if ed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(packets) = split_laced_headers(ed) {
+        return Ok(packets);
+    }
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 2 <= ed.len() {
+        let len = ((ed[off] as usize) << 8) | (ed[off + 1] as usize);
+        off += 2;
+        if off + len > ed.len() {
+            return Err(oxideav_core::Error::invalid(
+                "oxideav-theora: extradata header length runs past the buffer",
+            ));
+        }
+        out.push(&ed[off..off + len]);
+        off += len;
+    }
+    Ok(out)
+}
+
+/// The laced packing of [`split_extradata_headers`], or `None` when
+/// `ed` is not in that form.
+fn split_laced_headers(ed: &[u8]) -> Option<Vec<&[u8]>> {
+    let count = usize::from(*ed.first()?) + 1;
+    let mut off = 1usize;
+    let mut sizes = Vec::with_capacity(count);
+    for _ in 0..count - 1 {
+        let mut size = 0usize;
+        loop {
+            let b = *ed.get(off)?;
+            off += 1;
+            size += usize::from(b);
+            if b < 255 {
+                break;
+            }
+        }
+        sizes.push(size);
+    }
+    let body = ed.get(off..)?;
+    let listed: usize = sizes.iter().sum();
+    sizes.push(body.len().checked_sub(listed)?);
+    if !body.starts_with(b"\x80theora") {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut at = 0usize;
+    for size in sizes {
+        out.push(&body[at..at + size]);
+        at += size;
+    }
+    Some(out)
 }
 
 // -----------------------------------------------------------------------------
@@ -18679,6 +19352,29 @@ impl TheoraEncoder {
         Self::with_keyframe_interval(codec_id, ident, tuned, qi, keyframe_interval)
     }
 
+    /// Grant the encoder a worker budget (builder form of
+    /// [`TheoraEncoder::set_threads`]).
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.set_threads(threads);
+        self
+    }
+
+    /// Grant the encoder a worker budget: up to `threads` threads share
+    /// the per-macro-block analysis of the rate-distortion mode
+    /// decision (motion search and candidate pricing), the per-block
+    /// transform / quantise / RDOQ stage, and the reconstruction of the
+    /// internal reference decoder. The default is `1` (serial) and
+    /// every emitted packet is byte-identical at every budget. The same
+    /// budget arrives through
+    /// [`set_execution_context`](oxideav_core::Encoder::set_execution_context).
+    pub fn set_threads(&mut self, threads: usize) {
+        let threads = threads.max(1);
+        self.frame_encoder.set_threads(threads);
+        if let Some(mirror) = self.mirror.as_mut() {
+            mirror.set_threads(threads);
+        }
+    }
+
     /// Set the P-frame inter mode-decision strategy (see
     /// [`InterModeStrategy`]). Returns `self` for builder chaining. The
     /// default is [`InterModeStrategy::RateDistortion`].
@@ -19575,12 +20271,18 @@ impl TheoraEncoder {
         let mirror = match self.mirror.as_mut() {
             Some(m) => m,
             None => {
-                let dec = FrameDecoder::new(self.ident.clone(), self.setup.clone())?;
+                let mut dec = FrameDecoder::new(self.ident.clone(), self.setup.clone())?;
+                dec.set_threads(self.frame_encoder.threads());
                 self.mirror = Some(Box::new(dec));
                 self.mirror.as_mut().unwrap()
             }
         };
-        mirror.decode_frame(&bytes)?;
+        mirror.decode_frame_in_place(&bytes)?;
+        if want_keyframe {
+            self.frame_encoder.discard_planned_motion();
+        } else {
+            self.frame_encoder.promote_planned_motion();
+        }
 
         // Rate control: fold the just-coded frame's size into the bucket
         // and recompute the quantizer for the next frame. The keyframe flag
@@ -19738,6 +20440,10 @@ impl oxideav_core::Encoder for TheoraEncoder {
             .ok_or(oxideav_core::Error::NeedMore)
     }
 
+    fn set_execution_context(&mut self, ctx: &oxideav_core::ExecutionContext) {
+        self.set_threads(ctx.threads);
+    }
+
     fn flush(&mut self) -> oxideav_core::Result<()> {
         // Drain the lookahead window (a no-op without one: every frame
         // was emitted on send_frame).
@@ -19770,17 +20476,7 @@ pub fn make_encoder(
 ) -> oxideav_core::Result<Box<dyn oxideav_core::Encoder>> {
     let mut ident: Option<TheoraIdentHeader> = None;
     let mut setup: Option<SetupHeaderTables> = None;
-    let ed = &params.extradata;
-    let mut off = 0usize;
-    while off + 2 <= ed.len() {
-        let len = ((ed[off] as usize) << 8) | (ed[off + 1] as usize);
-        off += 2;
-        if off + len > ed.len() {
-            return Err(oxideav_core::Error::invalid(
-                "oxideav-theora: encoder extradata header length runs past the buffer",
-            ));
-        }
-        let pkt = &ed[off..off + len];
+    for pkt in split_extradata_headers(&params.extradata)? {
         match pkt.first() {
             Some(0x80) => {
                 ident = Some(
@@ -19798,7 +20494,6 @@ pub fn make_encoder(
             // encoder writes its own comment header.
             _ => {}
         }
-        off += len;
     }
     let ident = ident.ok_or_else(|| {
         oxideav_core::Error::invalid(
@@ -26619,9 +27314,8 @@ mod tests {
                 &mut coeffs,
             )
             .unwrap();
-            // Compute how many bits the reader has advanced. byte_pos
-            // and bit_pos let us reconstruct the total.
-            let bits_consumed = (r.byte_pos as u32) * 8 + (7u32.wrapping_sub(r.bit_pos as u32));
+            // Compute how many bits the reader has advanced.
+            let bits_consumed = r.bits_consumed() as u32;
             assert_eq!(
                 bits_consumed, expected_bits,
                 "TOKEN={token} expected {expected_bits} bits, got {bits_consumed}"
@@ -30377,10 +31071,10 @@ mod tests {
         let out = reconstruct_block(&inputs, 0, 4, 4, &qis, &params, &refs).unwrap();
         // The previous-Y plane is ramp((rx + ry) % 256). With
         // BX=4, BY=4, MV=0, the 8×8 tile reads (rx+ry+8)..(rx+ry+18).
-        for by in 0..8 {
-            for bx in 0..8 {
+        for (by, row) in out.samples.iter().enumerate() {
+            for (bx, &got) in row.iter().enumerate() {
                 let expected = ((bx + by + 8) % 256) as u8;
-                assert_eq!(out.samples[by][bx], expected);
+                assert_eq!(got, expected);
             }
         }
     }
@@ -33978,14 +34672,10 @@ mod tests {
         // (carried through LASTDC[0]), so DCs run 1..=16 across the Y
         // plane and 1..=4 across each chroma plane. AC coefficients
         // are untouched by §7.8.2 and stay +1.
-        for bi in 0..24usize {
+        for (bi, block) in out.coeffs.iter().enumerate().take(24) {
             let plane_pos = if bi < 16 { bi } else { (bi - 16) % 4 };
-            assert_eq!(
-                out.coeffs[bi][0],
-                (plane_pos + 1) as i16,
-                "DC of block {bi}"
-            );
-            assert_eq!(out.coeffs[bi][1..], [1i16; 63], "AC of block {bi}");
+            assert_eq!(block[0], (plane_pos + 1) as i16, "DC of block {bi}");
+            assert_eq!(block[1..], [1i16; 63], "AC of block {bi}");
         }
     }
 
@@ -40616,6 +41306,145 @@ mod tests {
         );
     }
 
+    /// The direct token-bit walk prices every block exactly as the
+    /// materialised token plan does (same bits, same unencodable
+    /// verdicts), across sparse, dense, long-run and out-of-alphabet
+    /// blocks.
+    #[test]
+    fn token_bit_costs_direct_walk_matches_planned_pricing() {
+        let setup = decode_setup_header(&fixture_data::FIXTURE_SETUP_PACKET).unwrap();
+        let all = TokenBitCosts::from_tables(&setup.huffman_tables[..]);
+        let sel = TokenBitCosts::for_selected_plane(&setup.huffman_tables[..], 3, 11);
+        let mut seed = 0x0123_4567_89ab_cdefu64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let mut encodable = 0usize;
+        for trial in 0..20000 {
+            let mut block = [0i16; 64];
+            // Density from empty to full; magnitudes from ±1 to past
+            // the 580 alphabet ceiling.
+            let fill = next() % 65;
+            let amp = [2u32, 4, 8, 40, 600, 1300][trial % 6];
+            for _ in 0..fill {
+                let at = (next() % 64) as usize;
+                block[at] = (next() % (2 * amp + 1)) as i16 - amp as i16;
+            }
+            for costs in [&all, &sel] {
+                let want = costs.block_bits_planned(&block);
+                assert_eq!(costs.block_bits(&block), want, "block {block:?}");
+                encodable += usize::from(want.is_some());
+            }
+        }
+        assert!(encodable > 10000, "the sweep must mostly price real blocks");
+    }
+
+    /// The exchange-of-terms RDOQ makes exactly the decisions of the
+    /// re-walk-everything original, on quantized blocks of every
+    /// density, across λ from negligible to dominant, with real
+    /// codebooks and with a cost table full of uncodable tokens.
+    #[test]
+    fn rdoq_incremental_matches_full_repricing() {
+        let setup = decode_setup_header(&fixture_data::FIXTURE_SETUP_PACKET).unwrap();
+        let all = TokenBitCosts::from_tables(&setup.huffman_tables[..]);
+        let sel = TokenBitCosts::for_selected_plane(&setup.huffman_tables[..], 5, 2);
+        // A table where several run tokens (and the group-3 EOB) have
+        // no code: candidates that need them must be rejected the
+        // same way by both versions.
+        let mut holes = TokenBitCosts {
+            min_len: all.min_len,
+        };
+        for group in &mut holes.min_len {
+            group[7] = u8::MAX;
+            group[24] = u8::MAX;
+            group[30] = u8::MAX;
+        }
+        holes.min_len[3][0] = u8::MAX;
+        let params = &setup.quantization_parameters;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let mut moved = 0usize;
+        for trial in 0..12000 {
+            let qi = [4usize, 20, 40, 60][trial % 4];
+            let qmat = compute_quantization_matrix(params, trial % 2, trial % 3, qi).unwrap();
+            // A natural-order coefficient block with a decaying
+            // spectrum, so the quantized block has realistic structure.
+            let energy = [40u32, 300, 2000, 12000][(trial / 4) % 4];
+            let mut dqc = [0i16; 64];
+            for (ci, d) in dqc.iter_mut().enumerate() {
+                let weight = 1 + (ci / 8 + ci % 8) as u32;
+                let span = (energy / weight).max(1);
+                *d = (next() % (2 * span + 1)) as i16 - span as i16;
+            }
+            let q0 = quantize_block(&dqc, &qmat, &qmat);
+            let lambda = [1u64, 30, 400, 6000, 90000][(trial / 16) % 5];
+            for costs in [&all, &sel, &holes] {
+                let mut got = q0;
+                let mut want = q0;
+                rdoq_refine(&mut got, &dqc, &qmat, costs, lambda);
+                rdoq_refine_reference(&mut want, &dqc, &qmat, costs, lambda);
+                assert_eq!(got, want, "trial {trial}, λ = {lambda}");
+                moved += usize::from(got != q0);
+            }
+        }
+        assert!(moved > 3000, "the sweep must exercise real refinements");
+    }
+
+    /// The reciprocal-multiply quantizer equals rounded division for
+    /// every quantizer value and a dense sweep of dividends (the full
+    /// 2²⁸-case product was verified exhaustively offline).
+    #[test]
+    fn quantizer_reciprocals_reproduce_rounded_division() {
+        let reference = |num: i32, den: i32| -> i16 {
+            let half = den / 2;
+            let q = if num >= 0 {
+                (num + half) / den
+            } else {
+                (num - half) / den
+            };
+            q.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+        };
+        let mut dqc = [0i16; 64];
+        let mut m = QuantizationMatrix { values: [1; 64] };
+        for den in 1u16..=4096 {
+            m.values = [den; 64];
+            // 64 dividends per quantizer: the extremes, the rounding
+            // boundaries around small multiples, and a stride through
+            // the range that shifts with the quantizer.
+            let d = i32::from(den);
+            let mut cases = [0i32; 64];
+            cases[..8].copy_from_slice(&[-32768, -32767, 32767, 32766, 0, 1, -1, d]);
+            for (k, slot) in cases[8..36].iter_mut().enumerate() {
+                let mult = (k as i32 / 4) + 1;
+                let edge = mult * d + d / 2 + [-1, 0, 1, 2][k % 4] - 1;
+                *slot = if k % 8 < 4 { edge } else { -edge };
+            }
+            for (k, slot) in cases[36..].iter_mut().enumerate() {
+                *slot = ((k as i32 * 2341 + d * 37) % 65536) - 32768;
+            }
+            for (slot, &c) in dqc.iter_mut().zip(&cases) {
+                *slot = c.clamp(-32768, 32767) as i16;
+            }
+            let got = quantize_block(&dqc, &m, &m);
+            for (ci, &num) in dqc.iter().enumerate() {
+                let zzi = ZIGZAG_NATURAL_TO_ZIGZAG[ci] as usize;
+                assert_eq!(
+                    got[zzi],
+                    reference(i32::from(num), d),
+                    "num={num} den={den}"
+                );
+            }
+        }
+    }
+
     /// `TokenBitCosts` prices every token at the cheapest §6.4.4 code
     /// in its Huffman group: never longer than any single table's code,
     /// an all-zero block costs exactly the group-0 minimum EOB code,
@@ -40628,13 +41457,13 @@ mod tests {
 
         // Group minimum <= every individual table's code length.
         for hg in 0..5usize {
-            for token in 0..32usize {
+            for (token, &group_min) in costs.min_len[hg].iter().enumerate() {
                 for s in 0..16usize {
                     if let Some((_, len)) =
                         huffman_code_for_token(&setup.huffman_tables[16 * hg + s], token as u8)
                     {
                         assert!(
-                            costs.min_len[hg][token] <= len,
+                            group_min <= len,
                             "min_len[{hg}][{token}] must not exceed slot {s}'s length"
                         );
                     }
@@ -44119,5 +44948,50 @@ mod tests {
             data_bytes * 5 > budget_bytes * 3 && data_bytes * 5 < budget_bytes * 7,
             "coded {data_bytes} B vs budget {budget_bytes} B"
         );
+    }
+}
+
+#[cfg(test)]
+mod extradata_layout_tests {
+    use super::*;
+
+    fn laced(headers: &[&[u8]]) -> Vec<u8> {
+        let mut out = vec![(headers.len() - 1) as u8];
+        for h in &headers[..headers.len() - 1] {
+            let mut n = h.len();
+            while n >= 255 {
+                out.push(255);
+                n -= 255;
+            }
+            out.push(n as u8);
+        }
+        for h in headers {
+            out.extend_from_slice(h);
+        }
+        out
+    }
+
+    /// The laced packing a container hands over splits into the same
+    /// packets as the length-prefixed chain.
+    #[test]
+    fn laced_and_length_prefixed_extradata_split_alike() {
+        let mut ident = b"\x80theora".to_vec();
+        ident.extend_from_slice(&[7u8; 35]);
+        let mut comment = b"\x81theora".to_vec();
+        comment.extend_from_slice(&[1u8; 300]);
+        let mut setup = b"\x82theora".to_vec();
+        setup.extend_from_slice(&[9u8; 700]);
+        let headers: [&[u8]; 3] = [&ident, &comment, &setup];
+
+        let chain = pack_extradata(&headers).unwrap();
+        let from_chain = split_extradata_headers(&chain).unwrap();
+        let lace = laced(&headers);
+        let from_lace = split_extradata_headers(&lace).unwrap();
+        assert_eq!(from_chain, headers.to_vec());
+        assert_eq!(from_lace, headers.to_vec());
+        assert!(split_extradata_headers(&[]).unwrap().is_empty());
+        // A laced blob whose sizes overrun the buffer is not laced, and
+        // is then a malformed chain.
+        assert!(split_extradata_headers(&[2, 255, 255, 1]).is_err());
     }
 }

@@ -4,9 +4,115 @@ All notable changes to `oxideav-theora` are recorded here.
 
 ## [Unreleased]
 
+## [0.0.13](https://github.com/OxideAV/oxideav-theora/compare/v0.0.12...v0.0.13) - 2026-11-21
+
+### Other
+
+- read the laced extradata containers hand over
+- state the measured serial speed-up ranges exactly
+- README / CHANGELOG: round-492 throughput and rate-distortion tables
+- keyframe block stage under the worker budget; examples/rd_reference (reference-encoder RD comparison, runtime skip)
+- order-independent RD mode decision (-1.7% BD-rate) + threading under a caller budget
+- byte-identical speedups — lane transforms, reciprocal quantiser, separable token pricing, incremental RDOQ, in-place SAD
+- pipeline_vs_stepwise differential target + scheduled Fuzz workflow
+- throughput pipeline (2.8-3.5x serial) + band threading under a caller budget
+- clippy 1.100: iterator forms for needless_range_loop sites (output unchanged)
+- API hygiene: #[non_exhaustive] growable types, #[doc(hidden)] internals
+- edition 2024, MSRV 1.95
+- README examples use the current registry API
+- round-457 measured rate-distortion — final ladder, cumulative BD table, re-run elections; CHANGELOG summary
+- structured setup-header writer/parser pair target; roundtrip target drives lookahead/VBV/masking
+- byte-identical hot-path speedups — stack token plans, predictor fast paths, hoisted extraction, early-abandoned search SADs
+- measured-election intra quant matrices as the synthesized setup default; opt-in activity masking
+- lookahead planning — two-sided scene-cut keyframes, interval deferral, windowed rate shares, VBV model + enforcement
+- LAST1/LAST2 as explicit RD candidates, priced four-MV block search, iterated half-pixel refinement
+- RDOQ end-of-block search + exact 1/16 transform-gain distortion model
+- pinned Bjøntegaard battery — shared rd harness, luma/chroma/SSIM BD-rate vs round-453 curves, corpus .recon dump
+
+### Fixed
+
+- registry decoder / encoder: `extradata` in the laced packing containers hand over (the Ogg demuxer's gathered headers, a Matroska `CodecPrivate`) is read as well as the length-prefixed chain. A Theora stream in Ogg could not be opened: the decoder stopped with "expected identification header type 0x80".
+
 ### Changed
 
 - edition 2024, MSRV 1.95
+- **Decoder throughput (round 492)** — `FrameDecoder::decode_frame`
+  and `TheoraDecoder` now run a reorganised §7.11 pipeline
+  (`src/frame_pipeline.rs`) with bit-identical output: prefix lookup
+  tables for the 80 §6.4.4 token codebooks with the extra bits taken
+  from the same 32-bit peek (a word-based bit reader replaces the
+  bit-at-a-time one), §7.7.3 passes over a shrinking list of open
+  blocks instead of every block of the frame, DC prediction undone in
+  one raster sweep per plane, quantisation matrices evaluated once per
+  frame instead of twice per block, a 16-bit eight-lane inverse DCT
+  that drops the upper inputs when the coefficient count proves them
+  zero, predictor rows read straight from the reference plane, a
+  table-driven loop filter on row slices, and the new frame
+  reconstructed into a spare plane set that is *swapped* with the
+  previous-frame reference (keyframes pay one copy into the golden
+  slot). `TheoraDecoder` crops and flips straight out of the reference
+  store — one copy per plane per frame instead of four. Measured on
+  self-encoded streams (single thread, medians of back-to-back runs on
+  a shared machine): 1080p inter 106 → 305 fps, 1080p intra-only
+  49 → 139 fps, 720p inter 240 → 680 fps, 480p inter 517 → 1485 fps
+  (2.8–3.6× across the table in the README).
+- **Decoder threading under a caller budget** — `FrameDecoder::set_threads`
+  / `TheoraDecoder::with_threads` / `set_threads`, and
+  `Decoder::set_execution_context`; serial by default. Reconstruction
+  and the loop filter run on bands of whole super-block rows; the loop
+  filter's raster-order dependency is confined to the four pixel rows
+  at each band boundary, which every band replays on a private copy, so
+  the output is identical at every budget (pinned by tests and by the
+  `pipeline_vs_stepwise` fuzz target).
+- The bit writer packs whole fields through a 64-bit register instead
+  of one bit per iteration (same bytes).
+- **Order-independent rate-distortion mode decision (round 492)** —
+  the inter-frame decision (`src/inter_decision.rs`) is now a
+  per-macro-block analysis plus a serial resolution sweep. The motion
+  search is seeded by the previous inter frame's vector field instead
+  of by the running `LAST1` / `LAST2` state, then every macro block may
+  adopt a vector that won at one of its four neighbours or one of the
+  frame's three most common vectors; each candidate mode is priced
+  without motion-vector bits; the sweep adds the bit charge the
+  `LAST` predictors actually leave and prices the two predictors
+  themselves. Four-vector macro blocks search each block locally
+  around the macro block's and its neighbours' vectors and are not
+  priced when their four vectors coincide (a dominated spelling); the
+  golden search is skipped while the golden frame *is* the previous
+  frame. Battery BD-rate against the round-457 encoder: **−1.7 % luma,
+  −1.7 % chroma, −1.9 % SSIM** on the mean (`square0` −5.7 %, `cut`
+  −3.0 %, fixture `all-mb-modes` −1.3 %, `pan` −0.4 %, `blobs`
+  ±0.0 %); the pinned streams were re-validated byte-for-byte in a
+  black-box decoder and the campaign floors of `tests/bd_rate.rs`
+  tightened.
+- **Encoder threading under a caller budget** —
+  `TheoraEncoder::with_threads` / `set_threads`,
+  `Encoder::set_execution_context`, `FrameEncoder::set_threads`;
+  serial by default. The analysis stage and the per-block transform /
+  quantise / RDOQ stage are spread over the budget (the internal
+  reference decoder uses it too), as is the per-block stage of
+  keyframes; packets are byte-identical at every budget
+  (`encoder_output_is_identical_at_every_worker_budget`).
+- **Encoder speed, byte-identical output (round 492)** — the forward
+  and inverse transforms of the encoder run on eight lanes
+  (`forward_dct_block` / `inverse_dct_block`, equal to the
+  step-by-step transforms on every input including overflowing ones);
+  `quantize_block` divides by multiplying with tabulated reciprocals
+  `⌈2²⁸ / d⌉` (exact for every quantizer value and 16-bit dividend,
+  verified exhaustively); token bits are priced as a sum of separable
+  per-coefficient terms without materialising the token plan, which
+  lets RDOQ price each candidate by exchanging the terms it touches
+  instead of re-walking the block; the motion search reads reference
+  rows in place and never prices a vector twice. Measured at that
+  commit: 720p `pan` 6.8 → 12.1 fps, intra-only 10.6 → 38.0 fps, with
+  the same bytes out.
+
+### Fixed
+
+- §7.7.1 step 7(b): a zero-length EOB run now counts only *coded*
+  blocks still open, as the specification states — the previous driver
+  also counted the uncoded blocks of an inter frame, which made such a
+  packet fail with a left-over EOB run.
 
 Round 457 encoder-quality campaign, cumulative against the round-453
 encoder on the battery: **−15.3 % luma / −9.0 % chroma BD-rate,
@@ -27,13 +133,24 @@ stream black-box decoded byte-identically.
 
 ### Added
 
-- `Decoder::output_video_dimensions` / `output_pixel_format` on
-  `TheoraDecoder`: the picture region of the identification header in
-  force, which every frame is cropped to (headers sent once the decoder
-  is live are ignored). The format is `None` when an odd picture offset
-  with an even picture size along a subsampled axis gives the §4.4.4
-  chroma crop one more sample than the core layout has.
-
+- `FrameDecoder::decode_frame_in_place` — decode into the reference
+  store without returning a copy of the frame;
+  `FrameDecoder::decode_frame_stepwise` (hidden) keeps the previous
+  procedure-by-procedure chain as the oracle the pipeline is tested
+  against.
+- `fuzz/fuzz_targets/pipeline_vs_stepwise.rs` — differential target:
+  the pipeline at the serial budget and at 2..=5 workers against the
+  step-by-step chain on hostile packet chains (acceptance, frames and
+  reference planes must agree); `.github/workflows/fuzz.yml` schedules
+  all seven targets daily.
+- `examples/speed.rs` — encode / decode throughput probe on the shared
+  synthetic sequences (frames per second, wire and reconstruction
+  digests, worker budget).
+- `examples/rd_reference.rs` — rate-distortion comparison against a
+  black-box reference Theora encoder (four sequences, PSNR + SSIM vs
+  bytes, Bjøntegaard deltas). It needs an `ffmpeg` build that lists a
+  Theora encoder and skips at run time when there is none (as on the
+  machine this round ran on, whose `ffmpeg` carries only the decoder).
 - **Pinned Bjøntegaard battery (round 457)** — `tests/bd_rate.rs`
   encodes four deterministic 176×144 scenes (`square0`, `blobs`, `pan`,
   `cut`; 24 frames, keyframe interval 16) across the five-point quantizer

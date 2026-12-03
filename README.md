@@ -21,7 +21,11 @@ predictor-seeded motion estimation to half-pixel accuracy,
 rate-distortion-optimized quantization, measured-rate `MVMODE`
 election, per-block skip, adaptive quantization, content-tuned Huffman
 codebooks, non-macro-block-aligned picture regions, duplicate-frame
-packets, and one-pass or two-pass target-bitrate rate control. The
+packets, and one-pass or two-pass target-bitrate rate control. Both
+directions take a caller-granted worker budget (serial by default)
+with output identical at every budget; round 492 made the decoder
+2.8–3.6× faster serially and the encoder 1.5–3.5× (see the throughput
+sections). The
 round-453 quality campaign is **measured**: −21.0 % mean BD-rate /
 +2.35 dB mean BD-PSNR over the six-sequence `rd_ladder` battery versus
 the round-451 encoder (see the measured rate-distortion section), and
@@ -309,7 +313,19 @@ zero-initialized reference store.
   its four explicit vectors are paid for out of the rate term, so it is
   chosen only when the per-block fidelity gain justifies them (an
   all-equal four-MV is strictly dominated by uniform `INTER_MV` and never
-  wins). On a scene the golden
+  wins). Since round 492 this decision is **order independent**
+  (`src/inter_decision.rs`): the motion searches and the pricing of
+  every candidate are a pure per-macro-block analysis — seeded by the
+  previous inter frame's vector field rather than by the running
+  predictors, followed by a pass in which each macro block may adopt a
+  vector that won at one of its four neighbours or one of the frame's
+  three most common vectors — and a serial sweep in coded order then
+  adds the motion-vector bits the `LAST1` / `LAST2` state actually
+  leaves each candidate and prices the two predictors themselves. The
+  four-vector blocks are searched locally around the macro block's and
+  its neighbours' vectors, and the golden search is skipped while the
+  golden frame is still the previous frame (see the round-492 encoder
+  section for the measured effect). On a scene the golden
   reference predicts perfectly the RD path codes a distortion-free golden
   copy (SSD 0, 25 B) where the previous-reference-only motion path must
   code a large residual against the unrelated previous reference
@@ -567,6 +583,104 @@ chroma blocks that earlier diverged is now sample-exact.
   rather than staged, and container-level concerns among them
   (chaining, page framing) belong to the container crates.
 
+## Encoder throughput and rate-distortion (round 492)
+
+**Speed.** Two steps, measured with
+`cargo run --release --example speed -- --size WxH --seq <name> --threads n`
+(qi 32, keyframe interval 64 or intra-only; frames per second of
+`send_frame` → packets, medians of 3 runs, Apple M-series, machine
+shared with other build jobs):
+
+1. *Byte-identical kernels* — the forward and inverse transforms run on
+   eight lanes (equal to the step-by-step transforms on every input);
+   `quantize_block` divides by multiplying with tabulated reciprocals
+   `⌈2²⁸ / d⌉` (exact for every quantizer value and 16-bit dividend —
+   all 2²⁸ cases were checked); token bits are priced as a sum of one
+   term per non-zero coefficient plus the EOB, without building the
+   token plan, which lets RDOQ price a candidate by exchanging the
+   terms it touches instead of re-walking the block (quadratic →
+   linear in the coefficient count); the motion search reads reference
+   rows in place and never prices a vector twice; the internal
+   reference decoder is the fast pipeline above. Every rewrite is
+   tested against the formulation it replaced and left all fifteen
+   pinned wire digests unchanged.
+2. *Order-independent mode decision + threads* — see the inter-encoder
+   bullet: the analysis of each macro block and the transform /
+   quantise / RDOQ of each block are pure functions, spread over a
+   caller-granted budget (`TheoraEncoder::with_threads` / `set_threads`,
+   `Encoder::set_execution_context`; serial by default); the
+   `LAST1` / `LAST2` resolution, token writing and DC prediction stay
+   serial. `encoder_output_is_identical_at_every_worker_budget` pins
+   four stream shapes byte-for-byte at 1, 2, 3, 4 and 7 workers.
+
+| clip | round start | now, serial | 2 threads | 4 threads | 8 threads |
+|---|---|---|---|---|---|
+| 854×480 `pan` I+P | 16.2 | 29.0 | 50.0 | 77.6 | 99.7 |
+| 1280×720 `pan` I+P | 7.5 | 13.8 | 24.2 | 38.7 | 49.9 |
+| 1280×720 `blobs` I+P | 12.9 | 19.7 | 35.3 | 61.4 | 82.0 |
+| 1280×720 `pan` intra-only | 12.3 | 42.8 | 57.5 | 73.0 | 82.8 |
+| 1920×1080 `pan` I+P | 3.4 | 6.4 | 10.7 | 17.0 | 22.6 |
+| 1920×1080 `blobs` I+P | 5.8 | 9.1 | 16.5 | 28.8 | 38.3 |
+| 1920×1080 `pan` intra-only | 5.9 | 19.9 | 25.6 | 33.9 | 37.6 |
+
+**Rate-distortion.** The reorganised decision is not just neutral: on
+the six-sequence battery (`rd_ladder --fixtures … --ref <round-457
+save>`, qi 8/20/32/44/56, keyframe interval 16) it measures, against
+the encoder as round 457 left it:
+
+| sequence | BD-rate Y | BD-rate C | BD-rate SSIM | BD-PSNR Y |
+|---|---|---|---|---|
+| square0 | −5.73 % | −7.06 % | −5.07 % | +1.26 dB |
+| cut | −3.00 % | −2.75 % | −2.21 % | +0.23 dB |
+| fx-all-mb-modes | −1.31 % | +0.06 % | −4.06 % | +0.09 dB |
+| pan | −0.36 % | −0.34 % | −0.20 % | +0.01 dB |
+| blobs | +0.01 % | +0.07 % | −0.00 % | −0.00 dB |
+| fx-kf-interval-30 | 0.00 % | 0.00 % | 0.00 % | 0.00 dB |
+| **mean** | **−1.73 %** | **−1.67 %** | **−1.92 %** | **+0.26 dB** |
+
+Measured steps on the way (mean luma BD-rate against the same
+reference): dropping the predictor seeds altogether **+0.58 %**
+(`pan` +1.6 %); seeding from the previous frame's field −0.79 %
+(`square0` −5.1 %, `pan` still +1.6 %); adding the neighbour /
+dominant-vector adoption pass **−1.86 %**; replacing the four full
+per-block searches of the four-vector candidate by local searches
+around the surrounding vectors −1.73 % for 19 % more speed (seeded by
+the macro block's own vector alone it was −1.19 %). Two pruning rules
+were measured and **not** adopted: pricing golden candidates only when
+the golden search matched better (+0.24 % for no measurable speed) and
+skipping the intra candidate when the inter SAD is below the luma
+activity (+0.11 % for 6 % speed, the loss concentrated in the
+intra-heavy fixture). Pricing every analysed candidate rather than the
+fixed set was also rejected (`blobs` +0.3 % chroma). The campaign
+floors in `tests/bd_rate.rs` are tightened to the new curves
+(`square0` −28.3 % / `cut` −23.1 % / `pan` −17.8 % luma against the
+round-453 reference; `blobs` unchanged), and the re-pinned corpus was
+re-validated 15/15 byte-identical through the black-box route
+(`tests/encoded-corpus-notes.md`).
+
+Operating points after round 492 (bytes / luma PSNR dB; `blobs` and
+the keyframe-interval fixture are within a few bytes of the round-457
+table below):
+
+| sequence | qi 8 | qi 20 | qi 32 | qi 44 | qi 56 |
+|---|---|---|---|---|---|
+| square0 | 9047 / 33.65 | 10381 / 40.24 | 12890 / 44.84 | 15204 / 48.41 | 21091 / 51.71 |
+| blobs | 2423 / 34.49 | 4435 / 37.06 | 7555 / 38.79 | 11127 / 39.73 | 22015 / 43.19 |
+| pan | 8387 / 30.45 | 12865 / 33.16 | 20466 / 35.21 | 49295 / 36.57 | 122986 / 39.80 |
+| cut | 5660 / 34.05 | 7454 / 38.54 | 10324 / 40.86 | 14051 / 42.13 | 22910 / 44.44 |
+| fx-all-mb-modes | 2864 / 28.41 | 5656 / 32.23 | 10489 / 35.79 | 17257 / 40.37 | 23383 / 43.03 |
+| fx-kf-interval-30 | 283 / 26.34 | 441 / 30.72 | 629 / 38.73 | 791 / 42.08 | 1064 / 45.95 |
+
+**Against a reference encoder.** `examples/rd_reference.rs` builds the
+comparison the battery cannot make on its own — the same four
+sequences through a black-box reference Theora encoder reached via
+`ffmpeg`, scored with the same PSNR / SSIM code, Bjøntegaard deltas of
+this encoder against it. It needs an `ffmpeg` whose `-encoders` list
+includes a Theora encoder and skips at run time otherwise; the machine
+this round ran on carries only the decoder, so **no cross-encoder
+figure is claimed here** and the reference branch of the example is
+unexercised.
+
 ## Measured rate-distortion (round 457)
 
 `tests/bd_rate.rs` pins the crate's Bjøntegaard battery: four
@@ -726,17 +840,98 @@ equal-or-lower PSNR), with the scene-cut and measured-rate keyframe
 policies covering content changes — the `TheoraEncoder` guidance is
 interval 16–30 plus those policies, not short intervals.
 
-## Robustness and fuzzing (round 437, extended round 457)
+## Decoder throughput (round 492)
 
-The decode surface is fuzzed by a `fuzz/` sub-crate with six
-libFuzzer targets (round 457 added `setup_header_pair`, a structured
+`FrameDecoder::decode_frame` / `TheoraDecoder` run a reorganised §7.11
+pipeline (`src/frame_pipeline.rs`) whose output is bit-identical to the
+procedure-by-procedure chain it replaced (kept as the hidden
+`decode_frame_stepwise` oracle; the two are compared frame by frame on
+every staged third-party fixture, on the whole pinned self-encoded
+corpus, and continuously by the `pipeline_vs_stepwise` fuzz target):
+
+* **Tokens (§7.7)** — a 9-bit prefix table per codebook resolves a
+  token in one read and the extra bits come out of the same 32-bit
+  peek of a word-based bit reader; each `ti` pass walks only the blocks
+  still open instead of all of them; coefficients land directly in the
+  layout the inverse DCT consumes, in a buffer kept all-zero between
+  frames.
+* **DC prediction (§7.8)** — one raster sweep per plane over two
+  block-row buffers.
+* **Reconstruction (§7.9)** — the quantisation matrices are evaluated
+  once per frame (they were evaluated twice per block); the inverse DCT
+  runs eight lanes at a time in 16-bit arithmetic (proved equivalent to
+  the wider-integer procedure: the specification truncates to 16 bits
+  before every multiplication) and drops the upper four inputs when
+  the block's coefficient count shows them zero; predictor rows are
+  read straight from the reference plane, half-pixel averaging a row
+  at a time.
+* **Loop filter (§7.10)** — the specification's edge order on row
+  slices, with the limit function tabulated once per frame.
+* **Reference frames (§7.11 steps 7–8)** — the frame is reconstructed
+  into a spare plane set that is swapped with the previous-frame
+  reference (a keyframe pays one copy into the golden slot);
+  `TheoraDecoder` crops and flips straight out of the reference store,
+  one copy per plane per frame instead of four, and
+  `FrameDecoder::decode_frame_in_place` exposes the copy-free form.
+
+**Threads** are used only under a caller budget
+(`TheoraDecoder::with_threads` / `set_threads`,
+`Decoder::set_execution_context`, `FrameDecoder::set_threads`; the
+default is serial). Token decoding is inherently serial; reconstruction
+and the loop filter run on bands of whole super-block rows. The loop
+filter is order dependent, but only through the four pixel rows
+straddling a band boundary, and that strip evolves independently of
+the rest while the lower block row is filtered — so each band replays
+the neighbouring row's strip operations on a private copy and the
+result equals the serial order at every budget.
+
+Frames per second, decode + display crop, before → after
+(`cargo run --release --example speed -- --load <chain> --threads n`;
+streams self-encoded at qi 32 from the `pan` / `blobs` generators of
+`tests/common/rd.rs`, 24 inter frames at keyframe interval 64 or 8
+intra-only frames; Apple M-series, medians of 9–11 runs taken back to
+back on a machine shared with other build jobs, so absolute numbers
+are noisy — the ratios are the measurement; the decoded-plane digest
+is identical in every cell):
+
+| stream | before | after, serial | 2 threads | 4 threads | 8 threads |
+|---|---|---|---|---|---|
+| 854×480 `pan` inter | 517 | 1485 | 1905 | 2148 | 1883 |
+| 854×480 `pan` intra-only | 232 | 692 | 821 | 894 | 860 |
+| 854×480 `blobs` inter | 1230 | 4237 | 4658 | 4945 | 3463 |
+| 1280×720 `pan` inter | 240 | 680 | 921 | 1095 | 1038 |
+| 1280×720 `pan` intra-only | 109 | 309 | 383 | 421 | 421 |
+| 1280×720 `blobs` inter | 575 | 2005 | 1804 | 2306 | 2224 |
+| 1920×1080 `pan` inter | 106 | 305 | 413 | 503 | 499 |
+| 1920×1080 `pan` intra-only | 49 | 139 | 170 | 192 | 193 |
+| 1920×1080 `blobs` inter | 264 | 940 | 1196 | 1412 | 1253 |
+
+Serial decode is 2.8–3.6× faster. Thread scaling is bounded by the
+serial token pass (over half of an intra frame's time once
+reconstruction is fast) and by the per-frame cost of starting workers,
+which shows as the flat or falling 8-thread column; four workers give
+1.4–1.6× at 720p and above. A design that recorded tokens
+sequentially and replayed them per band (moving the coefficient
+scatter into the parallel phase) was measured and rejected: on this
+machine it was 20–40 % slower serially than scattering during the
+token pass.
+
+## Robustness and fuzzing (round 437, extended rounds 457 and 492)
+
+The decode surface is fuzzed by a `fuzz/` sub-crate with seven
+libFuzzer targets, scheduled daily by `.github/workflows/fuzz.yml`
+(added in round 492, which also added `pipeline_vs_stepwise`: the
+throughput pipeline at the serial budget and at 2..=5 workers against
+the step-by-step §7 chain on hostile packet chains — acceptance, frames
+and reference planes must agree; bounded sessions of the targets this
+round found nothing). Round 457 added `setup_header_pair`, a structured
 writer/parser target: fuzz-perturbed *valid* §6.4 tables — 7-bit
 loop-filter limits including the `NBITS = 0` table, 16-bit scale
 ladders, up to eight base matrices, fresh multi-range quant layouts —
 must serialize, parse, decode back equal, re-serialize
 byte-identically and evaluate §6.4.3 everywhere; the encoder→decoder
 contract target now also drives lookahead, VBV and activity masking;
-bounded sessions of all six this round found nothing): arbitrary bytes at the three §6 header decoders
+bounded sessions of all six that round found nothing. The targets cover arbitrary bytes at the three §6 header decoders
 (with the crate's own serializers as self-inverse oracles — an
 accepted ident header re-encodes byte-exactly, accepted setup tables
 survive an encode → decode fixpoint), hostile §7 packet chains
@@ -798,7 +993,10 @@ fix, MV coding, RDOQ + seeded search, selector re-pricing): all
 **15/15 scenarios byte-identical** each time, and two new stream
 shapes (a two-pass rate-controlled stream and an auto-adaptive-quant
 stream) were validated the same way (see
-`tests/encoded-corpus-notes.md`).
+`tests/encoded-corpus-notes.md`). Round 492 re-ran the route on the
+corpus re-pinned by the order-independent mode decision: **15/15
+byte-identical** again (the helper now muxes through the sibling
+container crate; `dupframes` is compared over its coded frames).
 
 ## Usage
 
